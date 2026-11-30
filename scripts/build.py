@@ -975,6 +975,44 @@ initToday();
 buildBuyList();
 bindChart();
 applyRange(250);
+
+/* 打开页面后拉一次同源的 data.json；有更新就替换重画。
+   这样任何人打开网页看到的都是最新数据，不需要定时任务。 */
+(function () {
+  if (window.__sbAutoLoad || !window.fetch) return;
+  window.__sbAutoLoad = 1;
+  fetch('data.json?t=' + Date.now(), { cache: 'no-store' })
+    .then(function (r) { return r.ok ? r.json() : null; })
+    .then(function (nd) {
+      if (!nd || !nd.updated) return;
+      if (String(nd.updated) <= String(D.updated)) return;
+
+      if (nd.v === 2 && nd.points) {
+        // 增量格式：只带新增的交易日，合并到内置的历史上
+        var lastAbs = D.d0 + D.d[D.d.length - 1];
+        var added = 0;
+        for (var i = 0; i < nd.points.length; i++) {
+          var pt = nd.points[i];
+          if (D.d0 + pt[0] <= lastAbs) continue;
+          D.d.push(pt[0]); D.z.push(pt[1]); D.r.push(pt[2]); D.s.push(pt[3]); D.u.push(pt[4]);
+          added++;
+        }
+        if (!added) return;
+        D.updated = nd.updated;
+        if (nd.now) D.now = nd.now;
+        if (nd.syncedAt) D.syncedAt = nd.syncedAt;
+        D.buys = [];
+        for (var j = 0; j < D.z.length; j++) {
+          if (D.z[j] <= -1.5 && (j === 0 || D.z[j - 1] > -1.5)) D.buys.push([j, D.z[j]]);
+        }
+      } else {
+        if (!nd.z) return;
+        D = nd;
+      }
+      try { initToday(); buildBuyList(); applyRange(250); drawZ(); } catch (e) {}
+    })
+    .catch(function () {});
+})();
 </script>
 </body>
 </html>
@@ -984,6 +1022,12 @@ html = HTML.replace("__DATA__", json.dumps(payload, separators=(",", ":"))).repl
 path = os.path.join(OUT, "index.html")
 with open(path, "w", encoding="utf-8") as f:
     f.write(html)
+
+# 同源数据文件：云函数每天更新它，页面打开时读取
+data_path = os.path.join(OUT, "data.json")
+with open(data_path, "w", encoding="utf-8") as f:
+    f.write(json.dumps(payload, separators=(",", ":"), ensure_ascii=False))
+print("data.json:", round(len(json.dumps(payload, separators=(",", ":"), ensure_ascii=False).encode("utf-8")) / 1024, 1), "kb")
 
 print("written:", path)
 print("kb:", round(len(html.encode("utf-8")) / 1024, 1))
