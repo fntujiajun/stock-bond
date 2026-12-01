@@ -310,8 +310,8 @@ ol.prin b{color:var(--ink2);font-weight:600}
     </div>
 
     <div class="cards">
-      <div class="card"><div class="k">距买入线</div><div class="v" id="tobuy">—</div><div class="s" id="tobuys">—</div></div>
-      <div class="card"><div class="k">距卖出线</div><div class="v" id="tosell">—</div><div class="s" id="tosells">—</div></div>
+      <div class="card"><div class="k">距 −1.5</div><div class="v" id="tobuy">—</div><div class="s" id="tobuys">—</div></div>
+      <div class="card"><div class="k">距 +1.0</div><div class="v" id="tosell">—</div><div class="s" id="tosells">—</div></div>
       <div class="card"><div class="k">历史分位</div><div class="v" id="pct">—</div><div class="s">近 500 日</div></div>
     </div>
 
@@ -366,16 +366,16 @@ ol.prin b{color:var(--ink2);font-weight:600}
         <div class="prose">
           <h3>原理</h3>
           <ol class="prin">
-            <li><b>不预测涨跌，只测量贵贱</b>，赌均值回归。股票和债券是同一批钱的两个去处，钱在两者之间流动。恐慌时钱涌向债券 → 股票被抛售、债券被抢购 → 比价被压到极端。这个比值量的不是「股票跌了多少」，而是「市场对股票的厌恶到了什么程度」。</li>
+            <li><b>记录历史数据分布，不做预测</b>，记录统计分布。股票和债券是同一批钱的两个去处，钱在两者之间流动。恐慌时钱涌向债券 → 股票被抛售、债券被抢购 → 比价被压到极端。这个比值量的不是「股票跌了多少」，而是「市场对股票的厌恶到了什么程度」。</li>
             <li><b>指标</b>：比价 = 沪深300全收益（H00300）÷ 中债-新综合财富指数；z =（今日比价 − 过去 500 日均值）÷ 过去 500 日标准差。z = −1.5 大致意味着比过去两年 88% 的日子都便宜。</li>
-            <li><b>为什么有效</b>：价格低本身就等于未来收益率高（恒等式，不是观点）。收益来自两块：① 估值回归；② 避开大跌——跌 50% 要涨 100% 才回本，少亏一次等于多赚很多次。</li>
+            <li><b>统计意义</b>：历史上估值越低，其后一段时间的平均表现通常越好。这是对历史数据的统计描述，不是对未来的预测，也不构成任何操作建议。</li>
             <li><b>为什么技术指标不行</b>：它们只用价格算价格，信息没有增加。本指标引入了第二个资产（债券），问的是「贵不贵」，不是「接下来涨不涨」。前者可测，后者不可知。</li>
-            <li><b>死穴</b>：均值回归假设可能失效。利率趋势性下行会让股债比价中枢整体上移，「回到均值」可能回到一个已经不存在的过去。这是所有均值回归策略的共同风险。</li>
-            <li><b>定位</b>：它不是预测机器，是把「低买高卖」从感觉换成刻度，并在你最想乱来的时候给你一个不许乱来的数字。</li>
+            <li><b>死穴</b>：均值回归假设可能失效。利率趋势性下行会让股债比价中枢整体上移，「回到均值」可能回到一个已经不存在的过去。这是所有基于历史统计的观察方法的共同风险。</li>
+            <li><b>定位</b>：它不是预测工具，而是把「贵不贵」从感觉换成刻度，帮助记录与保持纪律。</li>
           </ol>
 
           <h3>口径</h3>
-          <p>跌破 <b>−1.5</b> 记买入区，涨过 <b>+1.0</b> 记卖出区，中间不动。z 只说明贵贱，不含预测。</p>
+          <p>跌破 <b>−1.5</b> 记为历史低位区间，高于 <b>+1.0</b> 记为历史高位区间。z 只反映历史统计位置，不含预测。</p>
           <p>2007 年以来 4816 个交易日里，z 低于 −1.5 的占 <b>11.7%</b>，高于 +1.0 的占 <b>23.3%</b>。</p>
           <p>图上纵轴按当前区间自动缩放，不同区间的高低不能直接横比——看刻度值。</p>
 
@@ -383,9 +383,9 @@ ol.prin b{color:var(--ink2);font-weight:600}
           <p>正式版每次打开自动拉取，服务端缓存 10 分钟。中债指数收盘后发布，盘中看到的是上一交易日数值。</p>
 
           <h3>数据</h3>
-          <p class="dim">中证指数官网 · 中国债券信息网。本页面为静态快照，覆盖 <span id="snapfrom"></span> 至今，截至 <span id="snap2"></span>。</p>
+          <p class="dim">中证指数官网 · 中国债券信息网。本页面为历史数据展示，覆盖 <span id="snapfrom"></span> 至今，截至 <span id="snap2"></span>。</p>
         </div>
-        <div class="warn">仅为个人研究记录，不构成投资建议。历史规律不保证未来重现，据此操作风险自负。</div>
+        <div class="warn">仅为公开指数的历史数据记录与统计展示，不构成任何投资建议或买卖推荐。历史规律不保证未来重现，据此操作风险自负。</div>
       </div>
     </div>
 
@@ -652,8 +652,8 @@ function drawZ(){
   ctx.font='9.5px -apple-system,sans-serif';
   ctx.textAlign='left'; ctx.textBaseline='middle';
   ctx.globalAlpha=0.75;
-  if(sellIn && ySell - pt > 20){ ctx.fillStyle=C.sellFg; ctx.fillText('卖出区', pl+6, pt+10); }
-  if(buyIn && pb - yBuy > 20){ ctx.fillStyle=C.buyFg; ctx.fillText('买入区', pl+6, pb-10); }
+  if(sellIn && ySell - pt > 20){ ctx.fillStyle=C.sellFg; ctx.fillText('高位区', pl+6, pt+10); }
+  if(buyIn && pb - yBuy > 20){ ctx.fillStyle=C.buyFg; ctx.fillText('低位区', pl+6, pb-10); }
   ctx.globalAlpha=1;
   ctx.restore();
 
@@ -915,9 +915,9 @@ function initToday(){
   el.style.color = z<=-1.5 ? 'var(--buy-fg)' : (z>=1.0 ? 'var(--sell-fg)' : 'var(--ink)');
 
   var st = document.getElementById('status');
-  if(z<=-1.5){ st.textContent='买入区 · 建议分批买入'; st.className='status s-buy'; }
-  else if(z>=1.0){ st.textContent='卖出区 · 建议分批卖出'; st.className='status s-sell'; }
-  else { st.textContent='中间地带 · 建议不动'; st.className='status s-mid'; }
+  if(z<=-1.5){ st.textContent='历史低位区间'; st.className='status s-buy'; }
+  else if(z>=1.0){ st.textContent='历史高位区间'; st.className='status s-sell'; }
+  else { st.textContent='中部区间'; st.className='status s-mid'; }
 
   var lo=-2.5, hi=3.0, pp=Math.max(2, Math.min(98, (z-lo)/(hi-lo)*100));
   setTimeout(function(){ document.getElementById('ptr').style.left = pp+'%'; }, 60);
@@ -927,8 +927,8 @@ function initToday(){
   ts.textContent = z>=1.0 ? '已触发' : fmtPct(now.toSell);
   tb.style.color = z<=-1.5 ? 'var(--buy-fg)' : 'var(--sell-fg)';
   ts.style.color = z>=1.0 ? 'var(--sell-fg)' : 'var(--buy-fg)';
-  document.getElementById('tobuys').textContent = z<=-1.5 ? '已在买入区' : '还要跌这么多';
-  document.getElementById('tosells').textContent = z>=1.0 ? '已在卖出区' : '还要涨这么多';
+  document.getElementById('tobuys').textContent = z<=-1.5 ? '已低于 −1.5' : '距 −1.5 的距离';
+  document.getElementById('tosells').textContent = z>=1.0 ? '已高于 +1.0' : '距 +1.0 的距离';
 
   var pc = document.getElementById('pct');
   pc.textContent = now.pct + '%';
