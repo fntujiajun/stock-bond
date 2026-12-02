@@ -875,6 +875,7 @@ applyRange(250);
         if (!nd.z) return;
         D = nd;
       }
+      N = D.z.length;   // 合并后必须更新点数，否则图表仍停在旧的最后一天
       try { initToday(); buildBuyList(); applyRange(250); drawZ(); } catch (e) {}
     })
     .catch(function () {});
