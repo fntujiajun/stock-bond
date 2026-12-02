@@ -121,7 +121,7 @@ payload = {
     "s": [round(s[dates[i]], 1) for i in idx],
     "u": [round(sh_aligned[i], 1) if sh_aligned[i] is not None else 0 for i in idx],
     "now": {
-        "z": round(z[-1], 2),
+        "z": round(z[-1], 3),
         "toBuy": round(to_buy * 100, 1),
         "toSell": round(to_sell * 100, 1),
         "pct": round(pct * 100),
@@ -1009,6 +1009,7 @@ applyRange(250);
         if (!nd.z) return;
         D = nd;
       }
+      N = D.z.length;   // 合并后必须更新点数，否则图表仍停在旧的最后一天
       try { initToday(); buildBuyList(); applyRange(250); drawZ(); } catch (e) {}
     })
     .catch(function () {});
