@@ -25,7 +25,8 @@ def call(url, method="GET", data=None, extra=None, timeout=60):
 
 def stock_code(code, label=""):
     """按指数代码取日收盘价，返回 {YYYYMMDD: close}。"""
-    u = f"{CSI}?indexCode={code}&startDate=20041231&endDate=20261231"
+    end = datetime.datetime.utcnow().strftime("%Y%m%d")
+    u = f"{CSI}?indexCode={code}&startDate=20041231&endDate={end}"
     st, body = call(u, extra={"Referer": "https://www.csindex.com.cn/",
                               "Accept": "application/json"})
     tag = label or code
