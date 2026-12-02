@@ -777,24 +777,25 @@ function initToday(){
   var now = D.now;
   document.getElementById('asof').textContent = '数据截至 ' + D.updated;
   var z = now.z, el = document.getElementById('zval');
+  var zone = now.zone || (z<=-1.5 ? 'low' : (z>=1.0 ? 'high' : 'mid'));
   el.textContent = (z>=0?'+':'') + z.toFixed(2);
-  el.style.color = z<=-1.5 ? 'var(--buy-fg)' : (z>=1.0 ? 'var(--sell-fg)' : 'var(--ink)');
+  el.style.color = zone==='low' ? 'var(--buy-fg)' : (zone==='high' ? 'var(--sell-fg)' : 'var(--ink)');
 
   var st = document.getElementById('status');
-  if(z<=-1.5){ st.textContent='历史低位区间'; st.className='status s-buy'; }
-  else if(z>=1.0){ st.textContent='历史高位区间'; st.className='status s-sell'; }
+  if(zone==='low'){ st.textContent='历史低位区间'; st.className='status s-buy'; }
+  else if(zone==='high'){ st.textContent='历史高位区间'; st.className='status s-sell'; }
   else { st.textContent='中部区间'; st.className='status s-mid'; }
 
   var lo=-2.5, hi=3.0, pp=Math.max(2, Math.min(98, (z-lo)/(hi-lo)*100));
   setTimeout(function(){ document.getElementById('ptr').style.left = pp+'%'; }, 60);
 
   var tb=document.getElementById('tobuy'), ts=document.getElementById('tosell');
-  tb.textContent = z<=-1.5 ? '已触发' : fmtPct(now.toBuy);
-  ts.textContent = z>=1.0 ? '已触发' : fmtPct(now.toSell);
-  tb.style.color = z<=-1.5 ? 'var(--buy-fg)' : 'var(--sell-fg)';
-  ts.style.color = z>=1.0 ? 'var(--sell-fg)' : 'var(--buy-fg)';
-  document.getElementById('tobuys').textContent = z<=-1.5 ? '已低于 −1.5' : '距 −1.5 的距离';
-  document.getElementById('tosells').textContent = z>=1.0 ? '已高于 +1.0' : '距 +1.0 的距离';
+  tb.textContent = zone==='low' ? '已触发' : fmtPct(now.toBuy);
+  ts.textContent = zone==='high' ? '已触发' : fmtPct(now.toSell);
+  tb.style.color = zone==='low' ? 'var(--buy-fg)' : 'var(--sell-fg)';
+  ts.style.color = zone==='high' ? 'var(--sell-fg)' : 'var(--buy-fg)';
+  document.getElementById('tobuys').textContent = zone==='low' ? '已低于 −1.5' : '距 −1.5 的距离';
+  document.getElementById('tosells').textContent = zone==='high' ? '已高于 +1.0' : '距 +1.0 的距离';
 
   var pc = document.getElementById('pct');
   pc.textContent = now.pct + '%';
