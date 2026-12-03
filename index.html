@@ -857,24 +857,25 @@ applyRange(250);
       if (nd.v === 2 && nd.points) {
         // 增量格式：只带新增的交易日，合并到内置的历史上
         var lastAbs = D.d0 + D.d[D.d.length - 1];
-        var added = 0;
         for (var i = 0; i < nd.points.length; i++) {
           var pt = nd.points[i];
           if (D.d0 + pt[0] <= lastAbs) continue;
           D.d.push(pt[0]); D.z.push(pt[1]); D.r.push(pt[2]); D.s.push(pt[3]); D.u.push(pt[4]);
-          added++;
         }
-        if (!added) return;
         D.updated = nd.updated;
         if (nd.now) D.now = nd.now;
         if (nd.syncedAt) D.syncedAt = nd.syncedAt;
-        // 低位事件由云端按原始 z 算好随增量下发，这里只追加，不重算
-        if (nd.buys && nd.buys.length) {
-          var idxMap = {};
-          for (var k = 0; k < D.d.length; k++) idxMap[D.d[k]] = k;
-          for (var bi = 0; bi < nd.buys.length; bi++) {
-            var idx = idxMap[nd.buys[bi][0]];
-            if (idx != null) D.buys.push([idx, nd.buys[bi][1]]);
+        // 低位事件以云端下发的判定为准：先撤销这些交易日的旧判定，再写入新判定。
+        // 与小程序保持一致，避免某天被重新判定时网页留着旧记录。
+        if (Array.isArray(nd.buys)) {
+          var eventsByDay = {};
+          for (var b0 = 0; b0 < D.buys.length; b0++) eventsByDay[D.d[D.buys[b0][0]]] = D.buys[b0][1];
+          for (var p0 = 0; p0 < nd.points.length; p0++) delete eventsByDay[nd.points[p0][0]];
+          for (var b1 = 0; b1 < nd.buys.length; b1++) eventsByDay[nd.buys[b1][0]] = nd.buys[b1][1];
+          D.buys = [];
+          for (var di = 0; di < D.d.length; di++) {
+            var day = D.d[di];
+            if (Object.prototype.hasOwnProperty.call(eventsByDay, day)) D.buys.push([di, eventsByDay[day]]);
           }
         }
       } else {
