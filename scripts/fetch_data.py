@@ -24,7 +24,8 @@ def call(url, method="GET", data=None, extra=None, timeout=60):
 
 
 def stock():
-    u = f"{CSI}?indexCode=H00300&startDate=20041231&endDate=20261231"
+    end = datetime.date.today().strftime("%Y%m%d")
+    u = f"{CSI}?indexCode=H00300&startDate=20041231&endDate={end}"
     st, body = call(u, extra={"Referer": "https://www.csindex.com.cn/",
                               "Accept": "application/json"})
     print(f"[csindex] http={st} bytes={len(body)}")
