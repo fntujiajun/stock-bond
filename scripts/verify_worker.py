@@ -3,6 +3,7 @@
 import datetime
 import json
 import math
+import time
 import urllib.error
 import urllib.request
 
@@ -51,12 +52,23 @@ def stock_code(code, label="", start=HISTORY_START):
     """按指数代码取日收盘价，返回 {YYYYMMDD: close}。"""
     end = latest_calendar_date()
     u = f"{CSI}?indexCode={code}&startDate={start}&endDate={end}"
-    st, body = call(u, extra={"Referer": "https://www.csindex.com.cn/",
-                              "Accept": "application/json"})
     tag = label or code
-    print(f"[csindex {tag}] http={st} bytes={len(body)}")
-    if st != 200:
-        raise ValueError(f"中证 {tag} 请求失败（HTTP {st}）")
+    headers = {"Referer": "https://www.csindex.com.cn/", "Accept": "application/json"}
+    for attempt in range(1, 4):
+        try:
+            status, body = call(u, extra=headers)
+        except OSError as error:
+            if attempt == 3:
+                raise OSError(f"中证 {tag} 三次请求均未成功") from error
+            print(f"[csindex {tag}] attempt {attempt}/3: {error}", flush=True)
+        else:
+            if status == 200:
+                break
+            if status not in {408, 429, 500, 502, 503, 504} or attempt == 3:
+                raise ValueError(f"中证 {tag} 请求失败（HTTP {status}）")
+            print(f"[csindex {tag}] attempt {attempt}/3: HTTP {status}", flush=True)
+        time.sleep(2 * attempt)
+    print(f"[csindex {tag}] http={status} bytes={len(body)}")
     records = json.loads(body).get("data")
     if not isinstance(records, list):
         raise ValueError(f"中证 {tag} 行情格式错误")
