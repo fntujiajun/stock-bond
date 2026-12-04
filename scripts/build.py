@@ -1,69 +1,71 @@
 # -*- coding: utf-8 -*-
-"""生成 M0 手机预览原型 v5：支持系统暗色模式（含画布配色）。
+"""生成股债比价网页和同源数据文件。"""
+import argparse
+import datetime
+import json
+import math
+from pathlib import Path
+import urllib.request
 
-用法：
-    python preview_gen.py            # 无条件重新抓取并生成
-    python preview_gen.py --if-new   # 只有中证出现更新的交易日才生成
-退出码：0=已更新  2=已是最新  3=探测失败
-"""
-import json, math, os, re, sys, datetime, urllib.request
-from verify_worker import stock, bond, stock_sh, ymd
+from verify_worker import BEIJING, MAX_BODY_SIZE, ROLLING_WINDOW, bond, stock, stock_code, stock_sh, ymd
 
-HERE = os.path.dirname(os.path.abspath(__file__))
-OUT = os.path.dirname(HERE)          # 仓库根目录
-PATH = os.path.join(OUT, "index.html")
-os.makedirs(OUT, exist_ok=True)
-
-CSI = "https://www.csindex.com.cn/csindex-home/perf/index-perf"
-UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
-      "(KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36")
+ROOT = Path(__file__).resolve().parents[1]
+PARSER = argparse.ArgumentParser(description=__doc__)
+PARSER.add_argument("--output-dir", type=Path, default=ROOT, help="网页和行情文件的输出目录")
+PARSER.add_argument("--published-data-url", help="自动发布前读取网站当前行情，防止日期回退")
+PARSER.add_argument("--if-new", action="store_true", help="中证没有新增交易日时以状态码 2 退出")
+ARGS = PARSER.parse_args()
 
 
-def probe_latest():
-    """轻量探测：只取最近 12 天，返回最新交易日 YYYYMMDD。"""
-    today = datetime.date.today()
-    start = (today - datetime.timedelta(days=12)).strftime("%Y%m%d")
-    end = today.strftime("%Y%m%d")
-    req = urllib.request.Request(
-        f"{CSI}?indexCode=H00300&startDate={start}&endDate={end}",
-        headers={"User-Agent": UA, "Referer": "https://www.csindex.com.cn/",
-                 "Accept": "application/json"})
-    with urllib.request.urlopen(req, timeout=25) as r:
-        j = json.loads(r.read())
-    ds = [x["tradeDate"] for x in (j.get("data") or [])]
-    return max(ds) if ds else None
+def read_baselines():
+    """同时检查当前提交与已发布版本的可见日期和历史范围。"""
+    baseline = []
+    index_path = ROOT / "index.html"
+    if index_path.exists():
+        data_start = index_path.read_text(encoding="utf-8").split("var D = ", 1)[1]
+        baseline.append(json.JSONDecoder().raw_decode(data_start)[0])
+
+    data_path = ROOT / "data.json"
+    if data_path.exists():
+        baseline.append(json.loads(data_path.read_text(encoding="utf-8")))
+
+    if ARGS.published_data_url:
+        if not ARGS.published_data_url.startswith("https://"):
+            raise ValueError("已发布数据地址必须使用 HTTPS")
+        req = urllib.request.Request(ARGS.published_data_url, headers={"Cache-Control": "no-cache"})
+        with urllib.request.urlopen(req, timeout=20) as response:
+            body = response.read(MAX_BODY_SIZE + 1)
+        if len(body) > MAX_BODY_SIZE:
+            raise ValueError("已发布数据响应超出大小限制")
+        baseline.append(json.loads(body))
+    return baseline
 
 
-def stored_date():
-    """读现有页面里烤进去的日期。"""
+baseline = read_baselines()
+current_date = max((datetime.date.fromisoformat(x["updated"]) for x in baseline), default=None)
+
+if ARGS.if_new:
+    start_date = datetime.datetime.now(BEIJING).date() - datetime.timedelta(days=12)
     try:
-        with open(PATH, encoding="utf-8") as f:
-            m = re.search(r'"updated":"(\d{4}-\d{2}-\d{2})"', f.read())
-        return m.group(1) if m else None
-    except FileNotFoundError:
-        return None
-
-
-if "--if-new" in sys.argv:
-    cur = stored_date()
-    try:
-        new = probe_latest()
-    except Exception as e:
+        new = max(stock_code("H00300", start=start_date.strftime("%Y%m%d")))
+    except (OSError, ValueError) as e:
         print("probe-failed:", e)
-        sys.exit(3)
-    if not new:
-        print("probe-failed: no trade date")
-        sys.exit(3)
-    if cur and new <= cur.replace("-", ""):
-        print(f"already-current page={cur} latest={new}")
-        sys.exit(2)
-    print(f"new-data {new} (page had {cur})")
+        raise SystemExit(3)
+    if current_date and new <= current_date.strftime("%Y%m%d"):
+        print(f"already-current page={current_date} latest={new}")
+        raise SystemExit(2)
 
-s, b, sh = stock(), bond(), stock_sh()
-if not s or not b:
-    sys.exit("数据抓取失败")
+s = stock()
+latest_stock_date = max(s)
+b = bond(required_date=latest_stock_date)
+sh = stock_sh()
 bm = {ymd(int(k)): v for k, v in b.items()}
-dates = sorted(k for k in s if k in bm and s[k] is not None and bm[k] is not None)
+dates = sorted(s.keys() & bm.keys())
+if len(dates) < ROLLING_WINDOW or dates[-1] != latest_stock_date:
+    raise SystemExit("最近股票交易日尚无可用的中债行情，保留已发布数据")
+latest_day = datetime.datetime.strptime(dates[-1], "%Y%m%d").date()
+if current_date and latest_day < current_date:
+    raise SystemExit(f"数据日期将从 {current_date} 倒退到 {latest_day}，已中止生成")
 
 # 上证指数按日期对齐，缺失的用前一个交易日收盘价填充
 sh_map, last_sh = {}, None
@@ -82,7 +84,7 @@ if _first is not None:
     sh_aligned = [v if v is not None else _first for v in sh_aligned]
 print(f"[上证] 对齐后 {len(sh_aligned)} 个点，缺失 {sum(1 for v in sh_aligned if v is None)} 个")
 R = [s[k] / bm[k] for k in dates]
-n, W = len(R), 500
+n, W = len(R), ROLLING_WINDOW
 
 z = [None] * n
 mu = sd = 0.0
@@ -109,10 +111,10 @@ start = next(i for i in range(n) if z[i] is not None)
 idx = list(range(start, n))
 d0 = dnum(dates[start])
 
-BUILD = datetime.datetime.now().strftime("%m-%d %H:%M")
+BUILD = datetime.datetime.now(BEIJING).strftime("%m-%d %H:%M")
 
 payload = {
-    "updated": dates[-1][:4] + "-" + dates[-1][4:6] + "-" + dates[-1][6:],
+    "updated": latest_day.isoformat(),
     "from": dates[start][:4] + "-" + dates[start][4:6],
     "d0": d0,
     "d": [dnum(dates[i]) - d0 for i in idx],
@@ -1027,17 +1029,19 @@ applyRange(250);
 </html>
 """
 
-html = HTML.replace("__DATA__", json.dumps(payload, separators=(",", ":"))).replace("__BUILD__", BUILD)
-path = os.path.join(OUT, "index.html")
-with open(path, "w", encoding="utf-8") as f:
-    f.write(html)
+available_days = {payload["d0"] + offset for offset in payload["d"]}
+for older in baseline:
+    if "d" in older:
+        missing = {older["d0"] + offset for offset in older["d"]} - available_days
+        if missing:
+            raise SystemExit(f"新行情缺少已发布历史中的 {len(missing)} 个交易日，已中止生成")
 
-# 同源数据文件：云函数每天更新它，页面打开时读取
-data_path = os.path.join(OUT, "data.json")
-with open(data_path, "w", encoding="utf-8") as f:
-    f.write(json.dumps(payload, separators=(",", ":"), ensure_ascii=False))
-print("data.json:", round(len(json.dumps(payload, separators=(",", ":"), ensure_ascii=False).encode("utf-8")) / 1024, 1), "kb")
+serialized = json.dumps(payload, separators=(",", ":"), allow_nan=False)
+html = HTML.replace("__DATA__", serialized).replace("__BUILD__", BUILD)
+ARGS.output_dir.mkdir(parents=True, exist_ok=True)
+for name, text in (("index.html", html), ("data.json", serialized)):
+    path = ARGS.output_dir / name
+    path.write_text(text, encoding="utf-8")
+    print("written:", path)
 
-print("written:", path)
-print("kb:", round(len(html.encode("utf-8")) / 1024, 1))
 print("points:", len(payload["z"]), "now:", payload["now"])
