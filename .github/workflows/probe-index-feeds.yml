@@ -1,0 +1,68 @@
+name: Probe official index feeds
+on:
+  push:
+    branches: [github-pages-daily]
+    paths: [".github/workflows/probe-index-feeds.yml"]
+  workflow_dispatch:
+permissions: {}
+jobs:
+  probe:
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    steps:
+      - name: Fetch official stock and bond series
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          import concurrent.futures, datetime, json, math, urllib.parse, urllib.request
+
+          now = datetime.datetime.now(datetime.timezone(datetime.timedelta(hours=8)))
+          base_headers = {"Accept": "application/json", "User-Agent": "Mozilla/5.0 StockBondFeed/1.0"}
+          end = now.strftime("%Y%m%d")
+          start = (now - datetime.timedelta(days=21)).strftime("%Y%m%d")
+          stock = "https://www.csindex.com.cn/csindex-home/perf/index-perf?" + urllib.parse.urlencode(
+              {"indexCode": "H00300", "startDate": start, "endDate": end}
+          )
+          bond_path = "/cbweb-mn/indices/singleIndexQuery?indexid=8a8b2ca0332abed20134ea76d8885831&qxlxt=00&ltcslx=&zslxt=CFZS&lx=1&locale="
+          targets = {
+              "H00300": (stock, "GET"),
+              "indices.chinabond.com.cn": ("https://indices.chinabond.com.cn" + bond_path, "POST"),
+              "yield.chinabond.com.cn": ("https://yield.chinabond.com.cn" + bond_path, "POST"),
+          }
+
+          def positive(value):
+              return math.isfinite(float(value)) and float(value) > 0
+
+          def parse(target):
+              name, (url, method) = target
+              headers = dict(base_headers)
+              if method == "POST":
+                  headers["Content-Type"] = "application/x-www-form-urlencoded"
+              try:
+                  request = urllib.request.Request(url, method=method, headers=headers)
+                  with urllib.request.urlopen(request, timeout=22) as response:
+                      data = json.load(response)
+                  if name == "H00300":
+                      days = {str(x["tradeDate"]).replace("-", "") for x in data["data"] if x["close"] is not None and positive(x["close"])}
+                  else:
+                      days = {
+                          datetime.datetime.fromtimestamp(int(k) / 1000, now.tzinfo).strftime("%Y%m%d")
+                          for k, v in data["CFZS_00"].items() if v is not None and positive(v)
+                      }
+                  print(f"{name}: {len(days)} dates, latest {max(days, default='none')}", flush=True)
+                  return name, days
+              except (OSError, ValueError, TypeError, KeyError) as e:
+                  print(f"{name}: {type(e).__name__}: {e}", flush=True)
+                  return name, set()
+
+          with concurrent.futures.ThreadPoolExecutor(max_workers=3) as pool:
+              result = dict(pool.map(parse, targets.items()))
+          current = result.pop("H00300")
+          if not current or max(current) > end:
+              raise SystemExit("H00300 has no usable current trading dates")
+          for name, dates in result.items():
+              overlap = dates & current
+              print(f"{name}: {len(overlap)} aligned dates, latest {max(overlap, default='none')}")
+          if not any(max(current) in dates for dates in result.values()):
+              raise SystemExit("No official bond response covers the latest stock trading date")
+          PY
