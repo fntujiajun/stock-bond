@@ -2,11 +2,12 @@ name: Daily stock-bond Pages update
 
 on:
   schedule:
-    # 19:17 Beijing time after market data is available.
+    # 19:17 Beijing time, followed by a 20:07 retry for late data or delayed starts.
     - cron: "17 11 * * *"
+    - cron: "7 12 * * *"
   workflow_dispatch:
   push:
-    branches: [main, github-pages-daily]
+    branches: [main]
     paths:
       - ".github/workflows/daily.yml"
       - "scripts/build.py"
@@ -24,6 +25,8 @@ jobs:
     timeout-minutes: 7
     permissions:
       contents: write
+    outputs:
+      data_sha: ${{ steps.snapshot.outputs.data_sha }}
     steps:
       - uses: actions/checkout@v6
       - uses: actions/setup-python@v6
@@ -33,6 +36,10 @@ jobs:
         run: >-
           python scripts/build.py --output-dir _site
           --published-data-url https://fntujiajun.github.io/stock-bond/data.json
+      - name: Record the validated snapshot checksum
+        id: snapshot
+        shell: bash
+        run: echo "data_sha=$(sha256sum _site/data.json | cut -d ' ' -f 1)" >> "$GITHUB_OUTPUT"
       - name: Package the site
         uses: actions/upload-pages-artifact@v4
         with:
@@ -58,7 +65,7 @@ jobs:
     if: github.ref == 'refs/heads/main'
     needs: build
     runs-on: ubuntu-latest
-    timeout-minutes: 7
+    timeout-minutes: 10
     permissions:
       pages: write
       id-token: write
@@ -69,3 +76,45 @@ jobs:
       - name: Deploy the validated snapshot
         id: deployment
         uses: actions/deploy-pages@v4
+      - name: Verify the public market snapshot
+        env:
+          PAGES_URL: ${{ steps.deployment.outputs.page_url }}
+          EXPECTED_DATA_SHA: ${{ needs.build.outputs.data_sha }}
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          import hashlib
+          import json
+          import os
+          import time
+          from urllib.request import Request, urlopen
+
+          base = os.environ["PAGES_URL"].rstrip("/") + "/"
+          expected = os.environ["EXPECTED_DATA_SHA"]
+          attempts = 12
+
+          def read_page(path, nonce):
+              url = base + path + "?verify=" + str(nonce)
+              request = Request(url, headers={"Cache-Control": "no-cache"})
+              with urlopen(request, timeout=12) as response:
+                  return response.read(1_000_001)
+
+          for attempt in range(1, attempts + 1):
+              try:
+                  nonce = time.time_ns()
+                  raw_data = read_page("data.json", nonce)
+                  if hashlib.sha256(raw_data).hexdigest() != expected:
+                      raise ValueError("Published data is not yet the new snapshot")
+                  payload = json.loads(raw_data)
+                  html = read_page("", nonce).decode("utf-8")
+                  embedded = json.JSONDecoder().raw_decode(html.split("var D = ", 1)[1])[0]
+                  if embedded != payload:
+                      raise ValueError("The home page and data.json show different snapshots")
+                  print(f"Public Pages verified: {payload['updated']}, {len(payload['d'])} trading days")
+                  break
+              except (IndexError, KeyError, OSError, ValueError) as error:
+                  print(f"Public verification {attempt}/{attempts}: {error}", flush=True)
+                  if attempt == attempts:
+                      raise SystemExit("The new snapshot could not be verified on the public site")
+                  time.sleep(10)
+          PY
