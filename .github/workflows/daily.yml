@@ -1,0 +1,57 @@
+name: Daily stock-bond Pages update
+
+on:
+  schedule:
+    # 19:17 Beijing time after market data is available.
+    - cron: "17 11 * * *"
+  workflow_dispatch:
+  push:
+    branches: [main, github-pages-daily]
+    paths:
+      - ".github/workflows/daily.yml"
+      - "scripts/build.py"
+      - "scripts/verify_worker.py"
+
+permissions: {}
+
+concurrency:
+  group: stock-bond-pages-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 7
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.11"
+      - name: Build and validate the market snapshot
+        run: >-
+          python scripts/build.py --output-dir _site
+          --published-data-url https://fntujiajun.github.io/stock-bond/data.json
+      - name: Package the site
+        uses: actions/upload-pages-artifact@v4
+        with:
+          path: _site
+
+  deploy:
+    if: github.ref == 'refs/heads/main'
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 7
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - name: Deploy the validated snapshot
+        id: deployment
+        uses: actions/deploy-pages@v4
