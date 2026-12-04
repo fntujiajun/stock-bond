@@ -105,7 +105,9 @@ def stock_sh():
 def bond(required_date=None):
     """读取中债-新综合财富总值（CBA00101），必要时切换官方域名。"""
     errors = []
-    for host in BOND_HOSTS:
+    for attempt, host in enumerate(BOND_HOSTS * 2):
+        if attempt == len(BOND_HOSTS):
+            time.sleep(4)
         try:
             status, body = call(f"https://{host}{BOND_PATH}", method="POST", extra={
                 "Content-Type": "application/x-www-form-urlencoded",

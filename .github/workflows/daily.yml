@@ -21,14 +21,22 @@ concurrency:
 
 jobs:
   build:
-    runs-on: ubuntu-latest
+    name: Build on ${{ matrix.runner }}
+    runs-on: ${{ matrix.runner }}
     timeout-minutes: 7
+    continue-on-error: true
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-latest, windows-latest]
     permissions:
-      contents: write
-    outputs:
-      data_sha: ${{ steps.snapshot.outputs.data_sha }}
+      contents: read
+    env:
+      PYTHONUTF8: "1"
     steps:
       - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
       - uses: actions/setup-python@v6
         with:
           python-version: "3.11"
@@ -36,16 +44,71 @@ jobs:
         run: >-
           python scripts/build.py --output-dir _site
           --published-data-url https://fntujiajun.github.io/stock-bond/data.json
-      - name: Record the validated snapshot checksum
+      - name: Upload the validated candidate
+        uses: actions/upload-artifact@v4
+        with:
+          name: market-snapshot-${{ matrix.runner }}
+          path: _site
+          if-no-files-found: error
+          retention-days: 1
+
+  deploy:
+    if: ${{ !cancelled() && github.ref == 'refs/heads/main' }}
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - uses: actions/checkout@v6
+      - name: Retrieve valid snapshots
+        uses: actions/download-artifact@v4
+        with:
+          path: _candidates
+          pattern: market-snapshot-*
+      - name: Choose the latest validated snapshot
         id: snapshot
         shell: bash
-        run: echo "data_sha=$(sha256sum _site/data.json | cut -d ' ' -f 1)" >> "$GITHUB_OUTPUT"
+        run: |
+          python3 - <<'PY'
+          import datetime
+          import hashlib
+          import json
+          import os
+          from pathlib import Path
+          import shutil
+
+          candidates = []
+          for data in Path("_candidates").glob("market-snapshot-*/data.json"):
+              if not data.with_name("index.html").is_file():
+                  continue
+              payload = json.loads(data.read_bytes())
+              day = datetime.date.fromisoformat(payload["updated"])
+              candidates.append((day, data.parent.name.endswith("ubuntu-latest"), data.parent))
+
+          if not candidates:
+              raise SystemExit("Neither GitHub runner produced a valid market snapshot. The last site remains published.")
+
+          day, _, chosen = max(candidates)
+          site = Path("_site")
+          site.mkdir(exist_ok=True)
+          for name in ("index.html", "data.json"):
+              shutil.copyfile(chosen / name, site / name)
+          digest = hashlib.sha256((site / "data.json").read_bytes()).hexdigest()
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as output:
+              print(f"data_sha={digest}", file=output)
+          print(f"Selected {chosen.name}, data through {day}")
+          PY
       - name: Package the site
         uses: actions/upload-pages-artifact@v4
         with:
           path: _site
       - name: Save a changed snapshot on the publishing branch
-        if: github.ref == 'refs/heads/main'
         shell: bash
         run: |
           set -euo pipefail
@@ -53,33 +116,20 @@ jobs:
             echo "The repository already has this snapshot."
             exit 0
           fi
-          trading_date=$(python -c 'import json; print(json.load(open("_site/data.json"))["updated"])')
+          trading_date=$(python3 -c 'import json; print(json.load(open("_site/data.json"))["updated"])')
           cp _site/index.html _site/data.json .
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git add -- index.html data.json
-          git commit -m "Update market snapshot through ${trading_date}"
+          git commit -m "Update market snapshot through $trading_date"
           git push origin HEAD:main
-
-  deploy:
-    if: github.ref == 'refs/heads/main'
-    needs: build
-    runs-on: ubuntu-latest
-    timeout-minutes: 10
-    permissions:
-      pages: write
-      id-token: write
-    environment:
-      name: github-pages
-      url: ${{ steps.deployment.outputs.page_url }}
-    steps:
       - name: Deploy the validated snapshot
         id: deployment
         uses: actions/deploy-pages@v4
       - name: Verify the public market snapshot
         env:
           PAGES_URL: ${{ steps.deployment.outputs.page_url }}
-          EXPECTED_DATA_SHA: ${{ needs.build.outputs.data_sha }}
+          EXPECTED_DATA_SHA: ${{ steps.snapshot.outputs.data_sha }}
         shell: bash
         run: |
           python3 - <<'PY'
