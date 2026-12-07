@@ -2,9 +2,11 @@ name: Daily stock-bond Pages update
 
 on:
   schedule:
-    # 19:17 Beijing time, followed by a 20:07 retry for late data or delayed starts.
-    - cron: "17 11 * * *"
-    - cron: "7 12 * * *"
+    # Mainland exchanges generally trade Monday to Friday.
+    - cron: "17 19 * * 1-5"
+      timezone: "Asia/Shanghai"
+    - cron: "7 20 * * 1-5"
+      timezone: "Asia/Shanghai"
   workflow_dispatch:
   push:
     branches: [main]
@@ -41,9 +43,23 @@ jobs:
         with:
           python-version: "3.11"
       - name: Build and validate the market snapshot
-        run: >-
-          python scripts/build.py --output-dir _site
-          --published-data-url https://fntujiajun.github.io/stock-bond/data.json
+        shell: bash
+        run: |
+          set -euo pipefail
+          args=(--output-dir _site --published-data-url https://fntujiajun.github.io/stock-bond/data.json)
+          if [[ "$GITHUB_EVENT_NAME" == "schedule" ]]; then
+            args+=(--if-new)
+          fi
+          status=0
+          build_log="$RUNNER_TEMP/stock-bond-build.log"
+          python scripts/build.py "${args[@]}" | tee "$build_log" || status=${PIPESTATUS[0]}
+          if [[ "$status" == 2 && "$GITHUB_EVENT_NAME" == "schedule" ]] && grep -q "^already-current " "$build_log"; then
+            mkdir -p _site
+            touch _site/no-new-data
+            echo "The latest trading day is already published."
+          else
+            exit "$status"
+          fi
       - name: Upload the validated candidate
         uses: actions/upload-artifact@v4
         with:
@@ -92,6 +108,9 @@ jobs:
               candidates.append((day, data.parent.name.endswith("ubuntu-latest"), data.parent))
 
           if not candidates:
+              if any(Path("_candidates").glob("market-snapshot-*/no-new-data")):
+                  print("No new trading day to publish.")
+                  raise SystemExit(0)
               raise SystemExit("Neither GitHub runner produced a valid market snapshot. The last site remains published.")
 
           day, _, chosen = max(candidates)
@@ -105,10 +124,12 @@ jobs:
           print(f"Selected {chosen.name}, data through {day}")
           PY
       - name: Package the site
+        if: steps.snapshot.outputs.data_sha != ''
         uses: actions/upload-pages-artifact@v4
         with:
           path: _site
       - name: Save a changed snapshot on the publishing branch
+        if: steps.snapshot.outputs.data_sha != ''
         shell: bash
         run: |
           set -euo pipefail
@@ -124,9 +145,11 @@ jobs:
           git commit -m "Update market snapshot through $trading_date"
           git push origin HEAD:main
       - name: Deploy the validated snapshot
+        if: steps.snapshot.outputs.data_sha != ''
         id: deployment
         uses: actions/deploy-pages@v4
       - name: Verify the public market snapshot
+        if: steps.snapshot.outputs.data_sha != ''
         env:
           PAGES_URL: ${{ steps.deployment.outputs.page_url }}
           EXPECTED_DATA_SHA: ${{ steps.snapshot.outputs.data_sha }}

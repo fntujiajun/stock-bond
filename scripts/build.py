@@ -7,7 +7,10 @@ import math
 from pathlib import Path
 import urllib.request
 
-from verify_worker import BEIJING, MAX_BODY_SIZE, ROLLING_WINDOW, bond, stock, stock_code, stock_sh, ymd
+from verify_worker import (
+    BEIJING, MAX_BODY_SIZE, ROLLING_WINDOW, bond, shanghai_from_snapshot,
+    stock, stock_code, stock_sh, ymd,
+)
 
 ROOT = Path(__file__).resolve().parents[1]
 PARSER = argparse.ArgumentParser(description=__doc__)
@@ -17,8 +20,8 @@ PARSER.add_argument("--if-new", action="store_true", help="中证没有新增交
 ARGS = PARSER.parse_args()
 
 
-def read_baselines():
-    """同时检查当前提交与已发布版本的可见日期和历史范围。"""
+def read_local_baselines():
+    """读取当前提交里的 index.html 和 data.json 快照。"""
     baseline = []
     index_path = ROOT / "index.html"
     if index_path.exists():
@@ -28,21 +31,51 @@ def read_baselines():
     data_path = ROOT / "data.json"
     if data_path.exists():
         baseline.append(json.loads(data_path.read_text(encoding="utf-8")))
+    return baseline
 
-    if ARGS.published_data_url:
-        if not ARGS.published_data_url.startswith("https://"):
-            raise ValueError("已发布数据地址必须使用 HTTPS")
-        req = urllib.request.Request(ARGS.published_data_url, headers={"Cache-Control": "no-cache"})
+
+def snapshot_day(payload, source):
+    if not isinstance(payload, dict):
+        raise ValueError(f"{source} 快照格式错误")
+    try:
+        return datetime.date.fromisoformat(str(payload["updated"]))
+    except (KeyError, TypeError, ValueError) as error:
+        raise ValueError(f"{source} 快照日期无效") from error
+
+
+def read_published_baseline(url):
+    """读取公开站点日期；真实探测失败以状态码 3 区分于“没有新行情”。"""
+    if not url.startswith("https://"):
+        raise ValueError("已发布数据地址必须使用 HTTPS")
+    try:
+        req = urllib.request.Request(url, headers={"Cache-Control": "no-cache"})
         with urllib.request.urlopen(req, timeout=20) as response:
             body = response.read(MAX_BODY_SIZE + 1)
         if len(body) > MAX_BODY_SIZE:
             raise ValueError("已发布数据响应超出大小限制")
-        baseline.append(json.loads(body))
-    return baseline
+        payload = json.loads(body)
+        snapshot_day(payload, "已发布数据")
+        return payload
+    except (OSError, ValueError) as error:
+        print("probe-failed: 已发布数据：", error)
+        raise SystemExit(3)
 
 
-baseline = read_baselines()
-current_date = max((datetime.date.fromisoformat(x["updated"]) for x in baseline), default=None)
+local_baseline = read_local_baselines()
+local_dates = [
+    snapshot_day(payload, f"本地快照 {index + 1}")
+    for index, payload in enumerate(local_baseline)
+]
+published_baseline = None
+published_date = None
+if ARGS.published_data_url:
+    published_baseline = read_published_baseline(ARGS.published_data_url)
+    published_date = snapshot_day(published_baseline, "已发布数据")
+
+baseline = list(local_baseline)
+if published_baseline is not None:
+    baseline.append(published_baseline)
+current_date = max(local_dates + ([published_date] if published_date else []), default=None)
 
 if ARGS.if_new:
     start_date = datetime.datetime.now(BEIJING).date() - datetime.timedelta(days=12)
@@ -51,14 +84,28 @@ if ARGS.if_new:
     except (OSError, ValueError) as e:
         print("probe-failed:", e)
         raise SystemExit(3)
-    if current_date and new <= current_date.strftime("%Y%m%d"):
+
+    if ARGS.published_data_url:
+        # 有无新行情以公开站点为准。公开站落后于已提交快照时仍要重跑，
+        # 否则会把“站点待追平”误判成“没有新数据”。
+        committed_date = max(local_dates, default=None)
+        site_day = published_date.strftime("%Y%m%d")
+        stale_site = committed_date is not None and committed_date > published_date
+        if new <= site_day and not stale_site:
+            print(f"already-current site={published_date} latest={new}")
+            raise SystemExit(2)
+        if stale_site and new <= site_day:
+            print(
+                f"[if-new] 公开站 {published_date} 落后已提交快照 {committed_date}，"
+                f"继续生成（行情最新 {new}）"
+            )
+    elif current_date and new <= current_date.strftime("%Y%m%d"):
         print(f"already-current page={current_date} latest={new}")
         raise SystemExit(2)
 
 s = stock()
 latest_stock_date = max(s)
 b = bond(required_date=latest_stock_date)
-sh = stock_sh()
 bm = {ymd(int(k)): v for k, v in b.items()}
 dates = sorted(s.keys() & bm.keys())
 if len(dates) < ROLLING_WINDOW or dates[-1] != latest_stock_date:
@@ -66,6 +113,28 @@ if len(dates) < ROLLING_WINDOW or dates[-1] != latest_stock_date:
 latest_day = datetime.datetime.strptime(dates[-1], "%Y%m%d").date()
 if current_date and latest_day < current_date:
     raise SystemExit(f"数据日期将从 {current_date} 倒退到 {latest_day}，已中止生成")
+
+# 上证全量抓取失败时，用最近一次完整快照的上证历史做回退基础。
+sh_cache = None
+cache_candidates = []
+for payload in baseline:
+    try:
+        candidate = shanghai_from_snapshot(payload)
+        candidate_day = snapshot_day(payload, "快照")
+    except ValueError as error:
+        if isinstance(payload, dict) and ("d" in payload or "u" in payload):
+            print(f"[上证] 快照不可用于回退：{error}", flush=True)
+        continue
+    cache_candidates.append((candidate_day, len(candidate), candidate))
+if cache_candidates:
+    sh_cache = max(cache_candidates, key=lambda item: (item[0], item[1]))[2]
+
+output_dates = dates[ROLLING_WINDOW - 1:]
+sh = stock_sh(
+    cached=sh_cache,
+    target_date=dates[-1],
+    required_dates=output_dates,
+)
 
 # 上证指数按日期对齐，缺失的用前一个交易日收盘价填充
 sh_map, last_sh = {}, None

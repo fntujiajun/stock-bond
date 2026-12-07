@@ -17,6 +17,11 @@ BEIJING = datetime.timezone(datetime.timedelta(hours=8))
 HISTORY_START = "20041231"
 ROLLING_WINDOW = 500
 MAX_BODY_SIZE = 12 * 1024 * 1024
+TRANSIENT_HTTP = {408, 429, 500, 502, 503, 504}
+
+
+class TransientFetchError(OSError):
+    """中证接口暂时不可用（网络、超时或可重试的 HTTP 状态）。"""
 
 
 def call(url, method="GET", data=None, extra=None, timeout=20):
@@ -59,13 +64,15 @@ def stock_code(code, label="", start=HISTORY_START):
             status, body = call(u, extra=headers)
         except OSError as error:
             if attempt == 3:
-                raise OSError(f"中证 {tag} 三次请求均未成功") from error
+                raise TransientFetchError(f"中证 {tag} 三次请求均未成功") from error
             print(f"[csindex {tag}] attempt {attempt}/3: {error}", flush=True)
         else:
             if status == 200:
                 break
-            if status not in {408, 429, 500, 502, 503, 504} or attempt == 3:
+            if status not in TRANSIENT_HTTP:
                 raise ValueError(f"中证 {tag} 请求失败（HTTP {status}）")
+            if attempt == 3:
+                raise TransientFetchError(f"中证 {tag} 请求失败（HTTP {status}）")
             print(f"[csindex {tag}] attempt {attempt}/3: HTTP {status}", flush=True)
         time.sleep(2 * attempt)
     print(f"[csindex {tag}] http={status} bytes={len(body)}")
@@ -97,9 +104,146 @@ def stock():
     return stock_code("H00300", "H00300")
 
 
-def stock_sh():
-    """上证综指（000001）"""
-    return stock_code("000001", "上证")
+def shanghai_from_snapshot(payload):
+    """从完整快照中恢复连续的上证历史，返回 {YYYYMMDD: close}。
+
+    只接受每个输出交易日都有正值收盘价的已发布快照；任何缺口都视为
+    “缓存不连续”，由调用方回退到原错误。
+    """
+    if not isinstance(payload, dict):
+        raise ValueError("快照格式错误")
+    try:
+        d0 = payload["d0"]
+        offsets = payload["d"]
+        values = payload["u"]
+        updated = payload["updated"]
+    except KeyError as error:
+        raise ValueError(f"快照缺少字段 {error.args[0]}") from error
+    if isinstance(d0, bool) or not isinstance(d0, int):
+        raise ValueError("快照 d0 无效")
+    if not isinstance(offsets, list) or not isinstance(values, list):
+        raise ValueError("快照 d/u 格式错误")
+    if not offsets or len(offsets) != len(values):
+        raise ValueError("快照 d/u 长度不一致")
+    try:
+        first_day = datetime.date(1970, 1, 1) + datetime.timedelta(days=d0)
+    except (OverflowError, ValueError) as error:
+        raise ValueError("快照 d0 超出范围") from error
+
+    result = {}
+    previous = None
+    last_day = None
+    for offset, value in zip(offsets, values):
+        if isinstance(offset, bool) or not isinstance(offset, int) or offset < 0:
+            raise ValueError("快照日期偏移无效")
+        try:
+            day = (first_day + datetime.timedelta(days=offset)).strftime("%Y%m%d")
+        except (OverflowError, ValueError) as error:
+            raise ValueError("快照日期超出范围") from error
+        if previous is not None and day <= previous:
+            raise ValueError("快照日期未严格递增")
+        close = positive_close(value)
+        if close is None:
+            raise ValueError(f"快照 {day} 缺少有效上证收盘价")
+        result[day] = close
+        previous = day
+        last_day = day
+    try:
+        updated_day = datetime.date.fromisoformat(str(updated)).strftime("%Y%m%d")
+    except (TypeError, ValueError) as error:
+        raise ValueError("快照 updated 无效") from error
+    if updated_day != last_day:
+        raise ValueError("快照 updated 与最后一个交易日不一致")
+    return result
+
+
+def _normalise_day(value):
+    day = str(value)
+    if len(day) != 8 or not day.isascii() or not day.isdigit():
+        raise ValueError(f"交易日无效：{value!r}")
+    try:
+        datetime.date(int(day[:4]), int(day[4:6]), int(day[6:]))
+    except ValueError as error:
+        raise ValueError(f"交易日无效：{value!r}") from error
+    return day
+
+
+def _shanghai_from_cache(cached, target_date, required_dates):
+    cache = {}
+    for raw_day, raw_close in cached.items():
+        day = _normalise_day(raw_day)
+        close = positive_close(raw_close)
+        if close is None:
+            raise ValueError(f"快照 {day} 缺少有效上证收盘价")
+        cache[day] = close
+    if not cache:
+        raise ValueError("快照没有上证历史")
+    cache_last = max(cache)
+
+    target = cache_last if target_date is None else _normalise_day(target_date)
+    required = sorted({_normalise_day(day) for day in (required_dates or [])})
+
+    # 快照自身必须连续覆盖到最新共同交易日之前的所有输出日期。
+    cache_limit = min(cache_last, target)
+    missing = [day for day in required if day <= cache_limit and day not in cache]
+    if missing:
+        raise ValueError(
+            f"完整快照缺少 {len(missing)} 个连续交易日"
+            f"（{missing[0]}..{missing[-1]}）"
+        )
+    if target <= cache_last:
+        if target not in cache:
+            raise ValueError(f"完整快照缺少最新共同交易日 {target} 的上证收盘价")
+        print(
+            f"[上证] 全量不可用，复用完整快照 {len(cache)} 个点，覆盖到 {cache_last}",
+            flush=True,
+        )
+        return cache
+
+    # 只向同一个官方数据源查询快照结束之后的部分，并逐日校验。
+    recent = stock_code("000001", "上证", start=cache_last)
+    merged = dict(cache)
+    for raw_day, close in recent.items():
+        day = _normalise_day(raw_day)
+        if day > cache_last:
+            merged[day] = close
+    missing = [day for day in required if day <= target and day not in merged]
+    if missing:
+        raise ValueError(
+            f"官方近期查询缺少 {len(missing)} 个交易日"
+            f"（{missing[0]}..{missing[-1]}）"
+        )
+    if target not in merged:
+        raise ValueError(f"官方近期查询缺少最新共同交易日 {target} 的上证收盘价")
+    print(
+        f"[上证] 全量不可用，复用快照 {len(cache)} 个点，"
+        f"近期查询补到 {target}（共 {len(merged)} 点）",
+        flush=True,
+    )
+    return merged
+
+
+def stock_sh(cached=None, target_date=None, required_dates=None):
+    """上证综指（000001）。
+
+    全量抓取遇到暂时网络/HTTP错误时，复用上次完整快照的上证历史，再用
+    同一个官方数据源的近期查询补到最新股债共同日。缓存不连续时保留原始
+    失败，不伪造收盘价。
+    """
+    try:
+        result = stock_code("000001", "上证")
+        if target_date is not None and target_date not in result:
+            raise TransientFetchError(f"上证全量查询缺少最新交易日 {target_date}")
+        return result
+    except TransientFetchError as full_error:
+        print(f"[上证] 全量抓取暂时失败：{full_error}", flush=True)
+        if not cached:
+            raise
+        try:
+            return _shanghai_from_cache(cached, target_date, required_dates)
+        except (OSError, ValueError) as cache_error:
+            print(f"[上证] 无法从完整快照补齐：{cache_error}", flush=True)
+            raise full_error from cache_error
 
 
 def bond(required_date=None):
