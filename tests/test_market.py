@@ -54,6 +54,25 @@ class Regression(unittest.TestCase):
             with self.assertRaises(ValueError):
                 snapshot.check_probe({self.days[-1]: 8}, value, "")
 
+    def test_large_request_falls_back_to_contiguous_ranges(self):
+        ranges = []
+
+        def query(code, label, start, end):
+            if start == market.HISTORY_START and end == "20261214":
+                raise market.TransientFetchError("timeout")
+            ranges.append((start, end))
+            return {start: 10, end: 11}
+
+        with patch.object(market, "latest_calendar_date", return_value="20261214"), \
+             patch.object(market, "_stock_range", side_effect=query):
+            prices = market.stock_code("H00300")
+        self.assertEqual(min(prices), market.HISTORY_START)
+        self.assertEqual(max(prices), "20261214")
+        self.assertGreater(len(ranges), 1)
+        for (_, end), (start, _) in zip(ranges, ranges[1:]):
+            self.assertEqual(datetime.date.fromisoformat(start) - datetime.date.fromisoformat(end),
+                             datetime.timedelta(days=1))
+
     def test_rollback(self):
         with self.assertRaises(ValueError):
             snapshot.check_probe({}, self.s, "20990101")

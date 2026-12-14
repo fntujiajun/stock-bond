@@ -56,6 +56,28 @@ def positive_close(value):
 def stock_code(code, label="", start=HISTORY_START):
     """按指数代码取日收盘价，返回 {YYYYMMDD: close}。"""
     end = latest_calendar_date()
+    try:
+        return _stock_range(code, label, start, end)
+    except TransientFetchError:
+        if code != "H00300" or start != HISTORY_START:
+            raise
+    # The full response is ~1.9 MB. Smaller requests often still succeed
+    # on runners that timed out while reading the large response.
+    print("[csindex H00300] 全量请求超时，改为分段获取", flush=True)
+    cursor = datetime.date.fromisoformat(start)
+    stop = datetime.date.fromisoformat(end)
+    result = {}
+    while cursor <= stop:
+        until = min(stop, cursor + datetime.timedelta(days=1460))
+        # Avoid a tiny final query entirely inside a market holiday.
+        if (stop - until).days < 35:
+            until = stop
+        result.update(_stock_range(code, label, cursor.strftime("%Y%m%d"), until.strftime("%Y%m%d")))
+        cursor = until + datetime.timedelta(days=1)
+    return result
+
+
+def _stock_range(code, label, start, end):
     u = f"{CSI}?indexCode={code}&startDate={start}&endDate={end}"
     tag = label or code
     headers = {"Referer": "https://www.csindex.com.cn/", "Accept": "application/json"}
