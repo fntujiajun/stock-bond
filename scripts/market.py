@@ -56,10 +56,19 @@ def positive_close(value):
 def stock_code(code, label="", start=HISTORY_START):
     """按指数代码取日收盘价，返回 {YYYYMMDD: close}。"""
     end = latest_calendar_date()
+    padding = datetime.timedelta(days=14)
+    if start != HISTORY_START:
+        # Keep the first requested day inside the returned range, too.
+        left = datetime.date.fromisoformat(start) - padding
+        data = _stock_range(code, label, left.strftime("%Y%m%d"), end)
+        recent = {day: value for day, value in data.items() if day >= start}
+        if not recent:
+            raise ValueError(f"中证 {code} 缺少 {start} 以来的行情")
+        return recent
     try:
         return _stock_range(code, label, start, end)
     except TransientFetchError:
-        if code != "H00300" or start != HISTORY_START:
+        if code != "H00300":
             raise
     # The full response is ~1.9 MB. Smaller requests often still succeed
     # on runners that timed out while reading the large response.
@@ -72,7 +81,13 @@ def stock_code(code, label="", start=HISTORY_START):
         # Avoid a tiny final query entirely inside a market holiday.
         if (stop - until).days < 35:
             until = stop
-        result.update(_stock_range(code, label, cursor.strftime("%Y%m%d"), until.strftime("%Y%m%d")))
+        # CSI may return a synthetic opening point or omit the final close
+        # at a range boundary. Keep only interior rows at each internal seam.
+        left = max(datetime.date.fromisoformat(start), cursor - padding)
+        right = min(stop, until + padding)
+        rows = _stock_range(code, label, left.strftime("%Y%m%d"), right.strftime("%Y%m%d"))
+        first, last = cursor.strftime("%Y%m%d"), until.strftime("%Y%m%d")
+        result.update((day, close) for day, close in rows.items() if first <= day <= last)
         cursor = until + datetime.timedelta(days=1)
     return result
 

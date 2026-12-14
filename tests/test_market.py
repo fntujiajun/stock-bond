@@ -54,24 +54,36 @@ class Regression(unittest.TestCase):
             with self.assertRaises(ValueError):
                 snapshot.check_probe({self.days[-1]: 8}, value, "")
 
-    def test_large_request_falls_back_to_contiguous_ranges(self):
+    def test_large_request_discards_boundary_artifacts(self):
         ranges = []
+        first = datetime.date.fromisoformat(market.HISTORY_START)
+        stop = datetime.date(2026, 12, 14)
+        days = [(first + datetime.timedelta(days=i)).strftime("%Y%m%d")
+                for i in range((stop - first).days + 1)]
+        expected = dict.fromkeys(days, 100)
 
         def query(code, label, start, end):
             if start == market.HISTORY_START and end == "20261214":
                 raise market.TransientFetchError("timeout")
             ranges.append((start, end))
-            return {start: 10, end: 11}
+            result = {d: v for d, v in expected.items() if start <= d <= end}
+            if start != market.HISTORY_START:
+                result[start] = 999
+            if end != "20261214":
+                del result[end]
+            return result
 
         with patch.object(market, "latest_calendar_date", return_value="20261214"), \
              patch.object(market, "_stock_range", side_effect=query):
             prices = market.stock_code("H00300")
-        self.assertEqual(min(prices), market.HISTORY_START)
-        self.assertEqual(max(prices), "20261214")
+        self.assertEqual(prices, expected)
         self.assertGreater(len(ranges), 1)
-        for (_, end), (start, _) in zip(ranges, ranges[1:]):
-            self.assertEqual(datetime.date.fromisoformat(start) - datetime.date.fromisoformat(end),
-                             datetime.timedelta(days=1))
+
+    def test_recent_query_discards_padding_including_synthetic_first_row(self):
+        with patch.object(market, "_stock_range", return_value={"20261201": 1, "20261208": 42}):
+            self.assertEqual(market.stock_code("H00300", start="20261208"), {"20261208": 42})
+            with self.assertRaises(ValueError):
+                market.stock_code("000001", start="20261209")
 
     def test_rollback(self):
         with self.assertRaises(ValueError):
