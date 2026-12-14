@@ -2,30 +2,35 @@ name: Daily stock-bond Pages update
 
 on:
   schedule:
-    # Mainland exchanges generally trade Monday to Friday.
-    - cron: "17 19 * * 1-5"
-      timezone: "Asia/Shanghai"
-    - cron: "7 20 * * 1-5"
-      timezone: "Asia/Shanghai"
+    # UTC. Weekdays in Shanghai: 18:37, 19:17, 20:07 and 22:37.
+    - cron: "37 10,14 * * 1-5"
+    - cron: "17 11 * * 1-5"
+    - cron: "7 12 * * 1-5"
   workflow_dispatch:
   push:
     branches: [main]
     paths:
       - ".github/workflows/daily.yml"
-      - "scripts/build.py"
-      - "scripts/verify_worker.py"
+      - "scripts/**"
+      - "templates/**"
+      - "tests/**"
+      # An external legacy write may wake the job. Its payload is never read.
+      - "data.json"
 
 permissions: {}
-
 concurrency:
   group: stock-bond-pages-${{ github.ref }}
   cancel-in-progress: false
+
+env:
+  PYTHONUTF8: "1"
+  PUBLIC_URL: https://fntujiajun.github.io/stock-bond/
 
 jobs:
   build:
     name: Build on ${{ matrix.runner }}
     runs-on: ${{ matrix.runner }}
-    timeout-minutes: 7
+    timeout-minutes: 9
     continue-on-error: true
     strategy:
       fail-fast: false
@@ -33,8 +38,6 @@ jobs:
         runner: [ubuntu-latest, windows-latest]
     permissions:
       contents: read
-    env:
-      PYTHONUTF8: "1"
     steps:
       - uses: actions/checkout@v6
         with:
@@ -42,26 +45,14 @@ jobs:
       - uses: actions/setup-python@v6
         with:
           python-version: "3.11"
-      - name: Build and validate the market snapshot
-        shell: bash
+      - name: Run offline regression tests
         run: |
-          set -euo pipefail
-          args=(--output-dir _site --published-data-url https://fntujiajun.github.io/stock-bond/data.json)
-          if [[ "$GITHUB_EVENT_NAME" == "schedule" ]]; then
-            args+=(--if-new)
-          fi
-          status=0
-          build_log="$RUNNER_TEMP/stock-bond-build.log"
-          python scripts/build.py "${args[@]}" | tee "$build_log" || status=${PIPESTATUS[0]}
-          if [[ "$status" == 2 && "$GITHUB_EVENT_NAME" == "schedule" ]] && grep -q "^already-current " "$build_log"; then
-            mkdir -p _site
-            touch _site/no-new-data
-            echo "The latest trading day is already published."
-          else
-            exit "$status"
-          fi
-      - name: Upload the validated candidate
-        uses: actions/upload-artifact@v4
+          python -m unittest discover -s tests -v
+          node --test tests/page.test.js
+      - name: Build and validate official data
+        shell: bash
+        run: python scripts/build.py --output-dir _site --published-url "$PUBLIC_URL"
+      - uses: actions/upload-artifact@v4
         with:
           name: market-snapshot-${{ matrix.runner }}
           path: _site
@@ -82,112 +73,35 @@ jobs:
       url: ${{ steps.deployment.outputs.page_url }}
     steps:
       - uses: actions/checkout@v6
-      - name: Retrieve valid snapshots
-        uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v4
         with:
           path: _candidates
           pattern: market-snapshot-*
-      - name: Choose the latest validated snapshot
+      - name: Choose a consistent snapshot
         id: snapshot
-        shell: bash
         run: |
-          python3 - <<'PY'
-          import datetime
-          import hashlib
-          import json
-          import os
-          from pathlib import Path
-          import shutil
-
-          candidates = []
-          for data in Path("_candidates").glob("market-snapshot-*/data.json"):
-              if not data.with_name("index.html").is_file():
-                  continue
-              payload = json.loads(data.read_bytes())
-              day = datetime.date.fromisoformat(payload["updated"])
-              candidates.append((day, data.parent.name.endswith("ubuntu-latest"), data.parent))
-
-          if not candidates:
-              if any(Path("_candidates").glob("market-snapshot-*/no-new-data")):
-                  print("No new trading day to publish.")
-                  raise SystemExit(0)
-              raise SystemExit("Neither GitHub runner produced a valid market snapshot. The last site remains published.")
-
-          day, _, chosen = max(candidates)
-          site = Path("_site")
-          site.mkdir(exist_ok=True)
-          for name in ("index.html", "data.json"):
-              shutil.copyfile(chosen / name, site / name)
-          digest = hashlib.sha256((site / "data.json").read_bytes()).hexdigest()
-          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as output:
-              print(f"data_sha={digest}", file=output)
-          print(f"Selected {chosen.name}, data through {day}")
-          PY
-      - name: Package the site
-        if: steps.snapshot.outputs.data_sha != ''
-        uses: actions/upload-pages-artifact@v4
+          python3 scripts/publish.py select "$PUBLIC_URL"
+          if [[ ! -f unchanged ]]; then echo "publish=true" >> "$GITHUB_OUTPUT"; fi
+      - uses: actions/upload-pages-artifact@v4
+        if: steps.snapshot.outputs.publish == 'true'
         with:
           path: _site
-      - name: Save a changed snapshot on the publishing branch
-        if: steps.snapshot.outputs.data_sha != ''
-        shell: bash
+      - name: Save only changed files on main
+        if: steps.snapshot.outputs.publish == 'true'
         run: |
           set -euo pipefail
-          if cmp -s data.json _site/data.json; then
-            echo "The repository already has this snapshot."
-            exit 0
-          fi
-          trading_date=$(python3 -c 'import json; print(json.load(open("_site/data.json"))["updated"])')
-          cp _site/index.html _site/data.json .
+          cp _site/index.html _site/market.json .
+          git add -- index.html market.json
+          if git diff --cached --quiet; then exit 0; fi
+          day=$(python3 -c 'import json; print(json.load(open("market.json"))["updated"])')
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add -- index.html data.json
-          git commit -m "Update market snapshot through $trading_date"
+          git commit -m "Update market snapshot through $day"
           git push origin HEAD:main
       - name: Deploy the validated snapshot
-        if: steps.snapshot.outputs.data_sha != ''
+        if: steps.snapshot.outputs.publish == 'true'
         id: deployment
         uses: actions/deploy-pages@v4
-      - name: Verify the public market snapshot
-        if: steps.snapshot.outputs.data_sha != ''
-        env:
-          PAGES_URL: ${{ steps.deployment.outputs.page_url }}
-          EXPECTED_DATA_SHA: ${{ steps.snapshot.outputs.data_sha }}
-        shell: bash
-        run: |
-          python3 - <<'PY'
-          import hashlib
-          import json
-          import os
-          import time
-          from urllib.request import Request, urlopen
-
-          base = os.environ["PAGES_URL"].rstrip("/") + "/"
-          expected = os.environ["EXPECTED_DATA_SHA"]
-          attempts = 12
-
-          def read_page(path, nonce):
-              url = base + path + "?verify=" + str(nonce)
-              request = Request(url, headers={"Cache-Control": "no-cache"})
-              with urlopen(request, timeout=12) as response:
-                  return response.read(1_000_001)
-
-          for attempt in range(1, attempts + 1):
-              try:
-                  nonce = time.time_ns()
-                  raw_data = read_page("data.json", nonce)
-                  if hashlib.sha256(raw_data).hexdigest() != expected:
-                      raise ValueError("Published data is not yet the new snapshot")
-                  payload = json.loads(raw_data)
-                  html = read_page("", nonce).decode("utf-8")
-                  embedded = json.JSONDecoder().raw_decode(html.split("var D = ", 1)[1])[0]
-                  if embedded != payload:
-                      raise ValueError("The home page and data.json show different snapshots")
-                  print(f"Public Pages verified: {payload['updated']}, {len(payload['d'])} trading days")
-                  break
-              except (IndexError, KeyError, OSError, ValueError) as error:
-                  print(f"Public verification {attempt}/{attempts}: {error}", flush=True)
-                  if attempt == attempts:
-                      raise SystemExit("The new snapshot could not be verified on the public site")
-                  time.sleep(10)
-          PY
+      - name: Verify public HTML and market.json
+        if: steps.snapshot.outputs.publish == 'true'
+        run: python3 scripts/publish.py verify "$PUBLIC_URL"
