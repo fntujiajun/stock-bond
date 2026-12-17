@@ -6,7 +6,7 @@ from pathlib import Path
 
 from snapshot import assign_revision, baselines, check_coverage, check_probe, statistics
 from market import (
-    BEIJING, ROLLING_WINDOW, bond, shanghai_from_snapshot, stock_code, stock_sh,
+    BEIJING, ROLLING_WINDOW, PendingQuote, bond, shanghai_from_snapshot, stock_code, stock_sh,
 )
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -18,13 +18,17 @@ def build(root, published_url):
     # Cover a long holiday as well as days missed by earlier runs.
     start = datetime.datetime.now(BEIJING).date() - datetime.timedelta(days=35)
     probe = stock_code("H00300", start=start.strftime("%Y%m%d"))
-    stocks = stock_code("H00300")
-    check_probe(probe, stocks, previous)
+    stocks = check_probe(probe, stock_code("H00300"), previous)
     historical = {}
     for data in sorted(baseline, key=lambda v: (v["updated"], v.get("revision", 0))):
         historical.update(shanghai_from_snapshot(data))
     required = {day for day in stocks if previous and day > previous}
-    bonds = bond(required | historical.keys() | {max(stocks)})
+    try:
+        bonds = bond(required | historical.keys() | {max(stocks)})
+    except PendingQuote as error:
+        if error.day <= previous:
+            raise ValueError(f"中债已发布历史缺少 {error.day}") from error
+        raise
     output_days = sorted(stocks.keys() & bonds.keys())[ROLLING_WINDOW - 1:]
     shanghai = stock_sh(
         cached=historical,
@@ -45,11 +49,24 @@ def write_site(payload, output):
         (output / name).write_bytes(text.encode("utf-8"))
 
 
+def run(root, output, published_url, allow_pending=False):
+    try:
+        snapshot = build(root, published_url)
+    except PendingQuote as error:
+        if not allow_pending or error.day != datetime.datetime.now(BEIJING).strftime("%Y%m%d"):
+            raise
+        output.mkdir(parents=True, exist_ok=True)
+        (output / "pending.txt").write_text(error.day, encoding="ascii")
+        print(f"::notice::{error}，等待下次定时检查")
+        return
+    write_site(snapshot, output)
+    print("validated:", snapshot["updated"], len(snapshot["d"]), snapshot["now"])
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--output-dir", type=Path, default=ROOT)
     parser.add_argument("--published-url", help="已发布的 GitHub Pages 首页地址")
+    parser.add_argument("--allow-pending", action="store_true", help="当天行情未齐时等待下一轮检查")
     args = parser.parse_args()
-    snapshot = build(ROOT, args.published_url)
-    write_site(snapshot, args.output_dir)
-    print("validated:", snapshot["updated"], len(snapshot["d"]), snapshot["now"])
+    run(ROOT, args.output_dir, args.published_url, args.allow_pending)

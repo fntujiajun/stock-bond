@@ -22,6 +22,10 @@ def select(root):
         shanghai_from_snapshot(data)
         candidates.append((data["updated"], path.parent, data))
     if not candidates:
+        waiting = [file.read_text(encoding="ascii") for file in root.glob("market-snapshot-*/pending.txt")]
+        if len(waiting) == 2 and len(set(waiting)) == 1:
+            print(f"::notice::{waiting[0]} 行情尚未齐全，保留当前页面，下一轮自动重试")
+            return None
         raise ValueError("两台构建机均未生成完整行情，保留已发布页面")
     day, folder, data = max(candidates, key=lambda c: (c[0], c[1].name.endswith("ubuntu-latest")))
     for other_day, _, other in candidates:
@@ -61,7 +65,11 @@ def verify(base, attempts):
 if __name__ == "__main__":
     command, url = sys.argv[1:]
     if command == "select":
-        select(Path("_candidates")).rename(SITE)
+        selected = select(Path("_candidates"))
+        if selected is None:
+            Path("unchanged").touch()
+            raise SystemExit(0)
+        selected.rename(SITE)
         if all(Path(name).is_file() and Path(name).read_bytes() == (SITE / name).read_bytes()
                for name in FILES) and verify(url, 1):
             print("Repository and public site are current.")

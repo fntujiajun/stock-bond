@@ -3,9 +3,10 @@ name: Daily stock-bond Pages update
 on:
   schedule:
     # UTC. Weekdays in Shanghai: 18:37, 19:17, 20:07 and 22:37.
-    - cron: "37 10,14 * * 1-5"
+    - cron: "37 10 * * 1-5"
     - cron: "17 11 * * 1-5"
     - cron: "7 12 * * 1-5"
+    - cron: "37 14 * * 1-5"
   workflow_dispatch:
   push:
     branches: [main]
@@ -14,8 +15,6 @@ on:
       - "scripts/**"
       - "templates/**"
       - "tests/**"
-      # An external legacy write may wake the job. Its payload is never read.
-      - "data.json"
 
 permissions: {}
 concurrency:
@@ -51,7 +50,14 @@ jobs:
           node --test tests/page.test.js
       - name: Build and validate official data
         shell: bash
-        run: python scripts/build.py --output-dir _site --published-url "$PUBLIC_URL"
+        env:
+          SCHEDULE: ${{ github.event.schedule }}
+        run: |
+          args=(--output-dir _site --published-url "$PUBLIC_URL")
+          case "$SCHEDULE" in
+            "37 10 * * 1-5"|"17 11 * * 1-5"|"7 12 * * 1-5") args+=(--allow-pending) ;;
+          esac
+          python scripts/build.py "${args[@]}"
       - uses: actions/upload-artifact@v4
         with:
           name: market-snapshot-${{ matrix.runner }}

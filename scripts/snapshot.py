@@ -17,7 +17,6 @@ def read_html(html):
 
 
 def baselines(root, published_url):
-    # data.json is owned by the legacy publisher. Never take its date or prices.
     result = []
     for name in ("index.html", "market.json"):
         path = Path(root) / name
@@ -48,13 +47,26 @@ def baselines(root, published_url):
 
 
 def check_probe(probe, stocks, previous):
-    missing = probe.keys() - stocks.keys()
-    if missing:
-        raise ValueError(f"全量行情缺少近期查询中的交易日 {min(missing)}")
-    if max(stocks) < previous:
-        raise ValueError(f"股指日期回退至 {max(stocks)}，上次为 {previous}")
-    if any(stocks[k] != v for k, v in probe.items()):
+    """只补全尚未发布的末尾交易日，历史缺口和价格冲突均拒绝。"""
+    if not stocks or not probe:
+        raise ValueError("沪深300全收益行情为空")
+    end = max(stocks)
+    if end < previous:
+        raise ValueError(f"股指日期回退至 {end}，上次为 {previous}")
+    overlap = probe.keys() & stocks.keys()
+    if any(stocks[k] != probe[k] for k in overlap):
         raise ValueError("沪深300全收益近期和全量查询结果不一致")
+    missing = probe.keys() - stocks.keys()
+    if not missing:
+        return stocks
+    if min(missing) <= end:
+        raise ValueError(f"全量行情存在内部缺口 {min(missing)}")
+    if len(overlap) < 5 or end not in overlap or any(
+        day not in probe for day in stocks if min(probe) <= day <= end
+    ):
+        raise ValueError("近期与全量行情的日期无法完整衔接")
+    print(f"[H00300] 核对 {len(overlap)} 天，补齐 {sorted(missing)}", flush=True)
+    return stocks | {day: probe[day] for day in missing}
 
 
 def check_coverage(stocks, bonds, shanghai, previous, historical):

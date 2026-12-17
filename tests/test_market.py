@@ -1,4 +1,6 @@
+from contextlib import redirect_stdout
 import datetime
+import io
 import json
 import math
 from pathlib import Path
@@ -17,6 +19,8 @@ import snapshot
 
 class Regression(unittest.TestCase):
     def setUp(self):
+        # Keep simulated outages and workflow notices out of real build logs.
+        self.enterContext(redirect_stdout(io.StringIO()))
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
         self.root = Path(temp.name)
@@ -53,6 +57,41 @@ class Regression(unittest.TestCase):
         for value in ({}, {self.days[-1]: 7}):
             with self.assertRaises(ValueError):
                 snapshot.check_probe({self.days[-1]: 8}, value, "")
+
+    def test_tuesday_and_thursday_lag_match_full_rebuild(self):
+        for date in (datetime.date(2026, 12, 15), datetime.date(2026, 12, 17)):
+            days = [(date - datetime.timedelta(days=i)).strftime("%Y%m%d") for i in range(509, -1, -1)]
+            s = dict(zip(days, self.s.values()))
+            b = dict(zip(days, self.b.values()))
+            u = dict(zip(days, self.u.values()))
+            previous = snapshot.statistics(days[:-1], s, b, u)
+            build.write_site(previous, self.root)
+            probe = {d: s[d] for d in days[-26:]}
+            full = {d: s[d] for d in days[:-1]}
+            with patch.object(build, "stock_code", side_effect=[probe, full]), \
+                 patch.object(build, "stock_sh", return_value=u), \
+                 patch.object(build, "bond", return_value=b) as get_bond:
+                actual = build.build(self.root, None)
+            actual.pop("revision")
+            self.assertEqual(actual, snapshot.statistics(days, s, b, u))
+            self.assertIn(days[-1], get_bond.call_args.args[0])
+            self.assertNotIn(days[-1], full)
+
+    def test_refuse_untrusted_tail(self):
+        full = dict(self.s)
+        del full[self.days[-1]]
+        probe = {d: self.s[d] for d in self.days[-20:]}
+        bad = [
+            (dict(list(probe.items())[-4:]), full),
+            (probe, {k: v for k, v in full.items() if k != self.days[-3]}),
+            ({k: v for k, v in probe.items() if k != self.days[-3]}, full),
+            (probe | {self.days[-4]: 10}, full),
+        ]
+        for recent, history in bad:
+            with self.assertRaises(ValueError):
+                snapshot.check_probe(recent, history, self.days[-2])
+        with self.assertRaises(ValueError):
+            snapshot.check_probe(probe, full, self.days[-1])
 
     def test_large_request_discards_boundary_artifacts(self):
         ranges = []
@@ -134,6 +173,38 @@ class Regression(unittest.TestCase):
         self.assertGreater(fixed["revision"], self.payload["revision"])
         self.assertEqual(fixed["updated"], self.payload["updated"])
         self.assertNotIn("data.json", (self.root / "index.html").read_text(encoding="utf-8"))
+
+    def test_only_late_latest_bond_can_wait(self):
+        for missing in (self.days[-1], self.days[-2]):
+            raw = {str(int(datetime.datetime.strptime(k, "%Y%m%d").replace(
+                tzinfo=market.BEIJING).timestamp() * 1000)): v for k, v in self.b.items() if k != missing}
+            with patch.object(market, "call", return_value=(200, json.dumps({"CFZS_00": raw}))), \
+                 patch("market.time.sleep"), self.assertRaises(ValueError) as error:
+                market.bond(set(self.days))
+            self.assertEqual(isinstance(error.exception, market.PendingQuote), missing == self.days[-1])
+
+    def test_only_late_latest_shanghai_can_wait(self):
+        cache = {k: v for k, v in self.u.items() if k < self.days[-1]}
+        with patch.object(market, "stock_code", return_value=cache):
+            with self.assertRaises(market.PendingQuote):
+                market.stock_sh(cache, self.days[-1], self.days)
+
+    def test_wait_requires_two_confirmations_and_stops_at_final_attempt(self):
+        day = market.latest_calendar_date()
+        with patch.object(build, "build", side_effect=market.PendingQuote("中债", day)):
+            with self.assertRaises(market.PendingQuote):
+                build.run(self.root, self.root, None)
+            first = self.root / "market-snapshot-ubuntu-latest"
+            second = self.root / "market-snapshot-windows-latest"
+            build.run(self.root, first, None, allow_pending=True)
+            with self.assertRaises(ValueError):
+                publish.select(self.root)
+            build.run(self.root, second, None, allow_pending=True)
+            self.assertIsNone(publish.select(self.root))
+            self.assertFalse((first / "market.json").exists())
+        for failure in (market.PendingQuote("中债", "20220101"), ValueError("conflict"), TimeoutError()):
+            with patch.object(build, "build", side_effect=failure), self.assertRaises(type(failure)):
+                build.run(self.root, self.root, None, allow_pending=True)
 
     def test_published_site_unreachable(self):
         with patch("urllib.request.urlopen", side_effect=TimeoutError()), self.assertRaises(TimeoutError):

@@ -24,6 +24,14 @@ class TransientFetchError(OSError):
     """中证接口暂时不可用（网络、超时或可重试的 HTTP 状态）。"""
 
 
+class PendingQuote(ValueError):
+    """行情格式正常，只有最新交易日还没有发布。"""
+
+    def __init__(self, source, day):
+        self.day = day
+        super().__init__(f"{source} 尚未发布 {day} 的行情")
+
+
 def call(url, method="GET", data=None, extra=None, timeout=20):
     h = {"User-Agent": UA}
     if extra:
@@ -196,11 +204,13 @@ def shanghai_from_snapshot(payload):
 def stock_sh(cached, target_date, required_dates):
     """全量响应不完整时，复用验证过的历史，向中证补查其余日期。"""
     required = set(required_dates) | {target_date}
+    latest_missing = False
     try:
         result = stock_code("000001", "上证")
         missing = required - result.keys()
         if not missing:
             return result
+        latest_missing = missing == {target_date} and max(result) < target_date
         raise TransientFetchError(f"上证缺少 {len(missing)} 天，首日 {min(missing)}")
     except TransientFetchError as error:
         if not cached:
@@ -209,7 +219,11 @@ def stock_sh(cached, target_date, required_dates):
     result = dict(cached)
     missing = required - result.keys()
     if missing:
-        result.update(stock_code("000001", "上证近期", start=min(missing)))
+        start = datetime.date.fromisoformat(min(missing)) - datetime.timedelta(days=21)
+        recent = stock_code("000001", "上证近期", start=start.strftime("%Y%m%d"))
+        if latest_missing and missing == {target_date} and max(recent) < target_date:
+            raise PendingQuote("上证", target_date)
+        result.update(recent)
     missing = required - result.keys()
     if missing:
         raise ValueError(f"上证仍缺少 {len(missing)} 个交易日，首日 {min(missing)}")
@@ -219,6 +233,7 @@ def stock_sh(cached, target_date, required_dates):
 def bond(required_dates):
     """读取中债-新综合财富总值（CBA00101），必要时切换官方域名。"""
     errors = []
+    pending = 0
     for attempt, host in enumerate(BOND_HOSTS * 2):
         if attempt == len(BOND_HOSTS):
             time.sleep(4)
@@ -242,6 +257,8 @@ def bond(required_dates):
                 except (ValueError, OSError, OverflowError):
                     continue
                 close = positive_close(value)
+                if close is None and day in required_dates:
+                    raise ValueError(f"中债 {day} 收盘价无效")
                 if close is not None and HISTORY_START <= day <= today:
                     if day in result and result[day] != close:
                         raise ValueError(f"中债 {day} 存在冲突记录")
@@ -250,6 +267,8 @@ def bond(required_dates):
                 raise ValueError(f"有效交易日不足（{len(result)}）")
             missing = set(required_dates) - result.keys()
             if missing:
+                if missing == {max(required_dates)} and max(result) < max(required_dates):
+                    pending += 1
                 raise ValueError(f"中债缺少 {len(missing)} 个交易日，首日 {min(missing)}")
         except (OSError, ValueError, urllib.error.URLError) as exc:
             errors.append(f"{host}: {exc}")
@@ -257,6 +276,8 @@ def bond(required_dates):
             continue
         print(f"[chinabond] {host} rows={len(result)} first={min(result)} last={max(result)}")
         return result
+    if pending == len(errors):
+        raise PendingQuote("中债", max(required_dates))
     raise ValueError("官方中债接口未返回可用数据：" + "；".join(errors))
 
 
