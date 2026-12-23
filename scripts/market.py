@@ -21,7 +21,7 @@ TRANSIENT_HTTP = {408, 429, 500, 502, 503, 504}
 
 
 class TransientFetchError(OSError):
-    """中证接口暂时不可用（网络、超时或可重试的 HTTP 状态）。"""
+    """官方行情暂时不可用，下一轮可重试。"""
 
 
 class PendingQuote(ValueError):
@@ -234,6 +234,7 @@ def bond(required_dates):
     """读取中债-新综合财富总值（CBA00101），必要时切换官方域名。"""
     errors = []
     pending = 0
+    transient = 0
     for attempt, host in enumerate(BOND_HOSTS * 2):
         if attempt == len(BOND_HOSTS):
             time.sleep(4)
@@ -243,6 +244,8 @@ def bond(required_dates):
                 "Accept": "application/json",
                 "Referer": f"https://{host}/cbweb-mn/indices/single_index_query",
             })
+            if status in TRANSIENT_HTTP:
+                raise TransientFetchError(f"HTTP {status}")
             if status != 200:
                 raise ValueError(f"HTTP {status}")
             payload = json.loads(body)
@@ -270,7 +273,9 @@ def bond(required_dates):
                 if missing == {max(required_dates)} and max(result) < max(required_dates):
                     pending += 1
                 raise ValueError(f"中债缺少 {len(missing)} 个交易日，首日 {min(missing)}")
-        except (OSError, ValueError, urllib.error.URLError) as exc:
+        except (OSError, ValueError) as exc:
+            if isinstance(exc, OSError):
+                transient += 1
             errors.append(f"{host}: {exc}")
             print(f"[chinabond] {errors[-1]}", flush=True)
             continue
@@ -278,6 +283,8 @@ def bond(required_dates):
         return result
     if pending == len(errors):
         raise PendingQuote("中债", max(required_dates))
+    if transient == len(errors):
+        raise TransientFetchError("两个中债域名重试后均暂时不可用")
     raise ValueError("官方中债接口未返回可用数据：" + "；".join(errors))
 
 

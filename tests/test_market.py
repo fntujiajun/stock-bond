@@ -206,6 +206,51 @@ class Regression(unittest.TestCase):
             with patch.object(build, "build", side_effect=failure), self.assertRaises(type(failure)):
                 build.run(self.root, self.root, None, allow_pending=True)
 
+    def test_recent_confirmed_publication_skips_bond_probe(self):
+        build.write_site(self.payload, self.root)
+        first = self.root / "market-snapshot-ubuntu-latest"
+        probe = {k: self.s[k] for k in self.days[-7:]}
+        with patch.object(build, "baselines", return_value=[self.payload]), \
+             patch.object(build, "stock_code", return_value=probe) as fetch, \
+             patch.object(build, "bond", side_effect=AssertionError("unnecessary full fetch")):
+            build.run(self.root, first, "https://example.invalid/", scheduled=True)
+            self.assertEqual(fetch.call_count, 1)
+        self.assertEqual(publish.select(self.root), Path("."))
+        second = self.root / "market-snapshot-windows-latest"
+        build.write_site(self.payload, second)
+        self.assertEqual(publish.select(self.root), second)
+
+    def test_skip_expires_and_never_ignores_new_or_changed_day(self):
+        probe = {k: self.s[k] for k in self.days[-7:]}
+        self.assertTrue(build.recent_match(self.payload, probe))
+        self.assertFalse(build.recent_match(self.payload, probe | {"20230526": 1}))
+        self.assertFalse(build.recent_match(self.payload, probe | {self.days[-1]: 1}))
+        self.assertFalse(build.recent_match(dict(self.payload, revision=1), probe))
+
+    def test_network_outage_defers_only_scheduled_runs(self):
+        with patch.object(market, "call", side_effect=TimeoutError()), patch("market.time.sleep"):
+            with self.assertRaises(market.TransientFetchError):
+                market.bond(set(self.days))
+        with patch.object(build, "build", side_effect=market.TransientFetchError("timeout")):
+            with self.assertRaises(market.TransientFetchError):
+                build.run(self.root, self.root, None)
+            for runner in ("ubuntu-latest", "windows-latest"):
+                path = self.root / ("market-snapshot-" + runner)
+                build.run(self.root, path, None, scheduled=True)
+                self.assertFalse((path / "market.json").exists())
+            with patch.object(publish, "report") as report:
+                self.assertIsNone(publish.select(self.root))
+                report.assert_called_once()
+
+    def test_invalid_response_never_becomes_a_network_retry(self):
+        replies = [TimeoutError(), (200, b"{}"), TimeoutError(), TimeoutError()]
+        with patch.object(market, "call", side_effect=replies), patch("market.time.sleep"):
+            with self.assertRaises(ValueError):
+                market.bond(set(self.days))
+        with patch.object(build, "build", side_effect=ValueError("conflict")):
+            with self.assertRaises(ValueError):
+                build.run(self.root, self.root, None, scheduled=True)
+
     def test_published_site_unreachable(self):
         with patch("urllib.request.urlopen", side_effect=TimeoutError()), self.assertRaises(TimeoutError):
             build.build(self.root, "https://example.invalid/")

@@ -1,5 +1,6 @@
 """Select a complete runner result and verify the public site byte for byte."""
 import json
+import os
 from pathlib import Path
 import sys
 import time
@@ -12,6 +13,13 @@ FILES = ("index.html", "market.json")
 SITE = Path("_site")
 
 
+def report(message):
+    print(f"::warning::{message}")
+    if os.getenv("GITHUB_STEP_SUMMARY"):
+        with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as summary:
+            print(message, file=summary)
+
+
 def select(root):
     candidates = []
     for path in root.glob("market-snapshot-*/market.json"):
@@ -22,7 +30,14 @@ def select(root):
         shanghai_from_snapshot(data)
         candidates.append((data["updated"], path.parent, data))
     if not candidates:
+        if any(root.glob("market-snapshot-*/current.txt")):
+            # Use the checked-in pair only after checking the public site below.
+            return Path(".")
         waiting = [file.read_text(encoding="ascii") for file in root.glob("market-snapshot-*/pending.txt")]
+        retries = list(root.glob("market-snapshot-*/retry.txt"))
+        if retries and len(retries) + len(waiting) == 2:
+            report("本轮未发布。行情服务暂时不可用，保留原页面，下轮自动补查。")
+            return None
         if len(waiting) == 2 and len(set(waiting)) == 1:
             print(f"::notice::{waiting[0]} 行情尚未齐全，保留当前页面，下一轮自动重试")
             return None
@@ -48,11 +63,11 @@ def current(base, folder):
     return True
 
 
-def verify(base, attempts):
+def verify(base, attempts, folder=SITE):
     for i in range(attempts):
         try:
-            if current(base, SITE):
-                payload = json.loads((SITE / "market.json").read_bytes())
+            if current(base, folder):
+                payload = json.loads((folder / "market.json").read_bytes())
                 print(f"Public Pages verified: {payload['updated']}, {len(payload['d'])} trading days")
                 return True
         except OSError as error:
@@ -67,6 +82,12 @@ if __name__ == "__main__":
     if command == "select":
         selected = select(Path("_candidates"))
         if selected is None:
+            Path("unchanged").touch()
+            raise SystemExit(0)
+        if selected == Path("."):
+            if not verify(url, 3, selected):
+                raise SystemExit("仓库与线上页面不一致，不能跳过校验")
+            print("Verified both public files. No new trading day.")
             Path("unchanged").touch()
             raise SystemExit(0)
         selected.rename(SITE)

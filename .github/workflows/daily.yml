@@ -54,6 +54,7 @@ jobs:
           SCHEDULE: ${{ github.event.schedule }}
         run: |
           args=(--output-dir _site --published-url "$PUBLIC_URL")
+          if [[ "$GITHUB_EVENT_NAME" == "schedule" ]]; then args+=(--scheduled); fi
           case "$SCHEDULE" in
             "37 10 * * 1-5"|"17 11 * * 1-5"|"7 12 * * 1-5") args+=(--allow-pending) ;;
           esac
