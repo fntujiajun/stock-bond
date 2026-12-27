@@ -102,9 +102,12 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
+      actions: read
       contents: write
       pages: write
       id-token: write
+    env:
+      PAGES_PACKAGE: github-pages-${{ github.run_attempt }}
     environment:
       name: github-pages
       url: ${{ steps.deployment.outputs.page_url }}
@@ -119,8 +122,16 @@ jobs:
         run: python3 scripts/publish.py select "$PUBLIC_URL"
       - uses: actions/upload-pages-artifact@184611a949513b20f61dfa428290541c8711cfdf # v5.0.1
         if: steps.snapshot.outputs.publish == 'true'
+        id: archive
         with:
+          name: ${{ env.PAGES_PACKAGE }}
           path: _site
+      - name: Confirm the uploaded Pages package is visible
+        if: steps.snapshot.outputs.publish == 'true'
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          ARCHIVE_ID: ${{ steps.archive.outputs.artifact_id }}
+        run: python3 scripts/publish.py artifact "$ARCHIVE_ID"
       - name: Save only changed files on main
         if: steps.snapshot.outputs.publish == 'true'
         run: |
@@ -139,6 +150,8 @@ jobs:
         if: steps.snapshot.outputs.publish == 'true'
         id: deployment
         uses: actions/deploy-pages@368f82528645a54fb793d4d04e342629a3f51346 # v5.0.1
+        with:
+          artifact_name: ${{ env.PAGES_PACKAGE }}
       - name: Verify public HTML and market.json
         if: steps.snapshot.outputs.publish == 'true'
         run: python3 scripts/publish.py verify "$PUBLIC_URL"

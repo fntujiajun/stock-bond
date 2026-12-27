@@ -82,6 +82,36 @@ class Pipeline(unittest.TestCase):
     def save_cache(self):
         history.save(self.cache, self.days, self.stocks, self.bonds, self.sh)
 
+    def test_wait_for_this_attempts_package_after_upload_lag(self):
+        entries = [{"id": 7, "name": "github-pages-2", "expired": False, "size_in_bytes": 1024}]
+        def listing(items):
+            return io.BytesIO(json.dumps({"artifacts": items}).encode())
+
+        env = {"GITHUB_TOKEN": "test", "PAGES_PACKAGE": "github-pages-2",
+               "GITHUB_REPOSITORY": "sample/repo", "GITHUB_RUN_ID": "89"}
+        replies = [listing([]), TimeoutError(), listing([dict(entries[0], id=6)]), listing(entries)]
+        with patch.dict("os.environ", env), patch("publish.time.sleep") as sleep, \
+             patch.object(publish, "urlopen", side_effect=replies) as fetch:
+            publish.wait_for_artifact("7")
+            self.assertEqual(fetch.call_count, 4)
+            self.assertEqual(sleep.call_count, 4)
+            self.assertEqual(fetch.call_args.args[0].full_url,
+                             "https://api.github.com/repos/sample/repo/actions/runs/89/artifacts")
+
+    def test_never_deploy_missing_expired_or_wrong_package(self):
+        item = {"id": 7, "name": "github-pages-2", "expired": False, "size_in_bytes": 1024}
+        with self.assertRaises(ValueError):
+            publish.wait_for_artifact("")
+        env = {"GITHUB_TOKEN": "test", "PAGES_PACKAGE": "github-pages-2",
+               "GITHUB_REPOSITORY": "sample/repo", "GITHUB_RUN_ID": "89"}
+        for items in ([], [item, item], [dict(item, name="github-pages-1")],
+                      [dict(item, size_in_bytes=0)], [dict(item, expired=True)]):
+            def reply(*args, **kwargs):
+                return io.BytesIO(json.dumps({"artifacts": items}).encode())
+            with patch.dict("os.environ", env), patch("publish.time.sleep"), \
+                 patch.object(publish, "urlopen", side_effect=reply), self.assertRaises(RuntimeError):
+                publish.wait_for_artifact("7")
+
     def test_wrong_or_missing_official_index_code_is_rejected(self):
         for code in ("000001", None, ""):
             row = {"tradeDate": self.target, "close": 4000, "indexCode": code}

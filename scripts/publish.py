@@ -101,6 +101,34 @@ def verify(base, attempts, folder=SITE):
     return False
 
 
+def wait_for_artifact(artifact_id):
+    """An acknowledged upload can be missing from the run listing for a short time."""
+    if not artifact_id.isdecimal() or int(artifact_id) <= 0:
+        raise ValueError("缺少当前网页包的上传编号")
+    repo, run = os.environ["GITHUB_REPOSITORY"], os.environ["GITHUB_RUN_ID"]
+    name = os.environ["PAGES_PACKAGE"]
+    endpoint = f"https://api.github.com/repos/{repo}/actions/runs/{run}/artifacts"
+    request = Request(endpoint, headers={
+        "Authorization": "Bearer " + os.environ["GITHUB_TOKEN"],
+        "Accept": "application/vnd.github+json", "Cache-Control": "no-cache",
+    })
+    for delay in (4, 5, 10, 15, 30):
+        time.sleep(delay)
+        try:
+            with urlopen(request, timeout=10) as response:
+                listing = json.load(response)["artifacts"]
+        except (OSError, http.client.HTTPException, ValueError, KeyError) as error:
+            print(f"Pages package listing temporarily unavailable: {type(error).__name__}", flush=True)
+            continue
+        matches = [a for a in listing if a.get("name") == name]
+        if len(matches) == 1 and matches[0].get("id") == int(artifact_id) and (
+                matches[0].get("expired") is False and matches[0].get("size_in_bytes", 0) > 0):
+            print(f"Confirmed Pages package {name}, ID {artifact_id}.")
+            return
+        print("Waiting for the uploaded Pages package to appear in this run.", flush=True)
+    raise RuntimeError("本轮网页包未能确认，保留现有页面")
+
+
 def prepare(base, allow_pending=False):
     root = Path("_candidates")
     if {p.name for p in root.iterdir()} != {"market-snapshot-ubuntu-latest", "market-snapshot-windows-latest"}:
@@ -128,11 +156,13 @@ def prepare(base, allow_pending=False):
 
 
 if __name__ == "__main__":
-    command, url = sys.argv[1:]
-    if command == "select":
-        publish = prepare(url, allow_pending=os.environ.get("ALLOW_PENDING") == "true")
+    command, value = sys.argv[1:]
+    if command == "artifact":
+        wait_for_artifact(value)
+    elif command == "select":
+        publish = prepare(value, allow_pending=os.environ.get("ALLOW_PENDING") == "true")
         if os.getenv("GITHUB_OUTPUT"):
             with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
                 print(f"publish={str(publish).lower()}", file=out)
-    elif command != "verify" or not verify(url, 10):
+    elif command != "verify" or not verify(value, 10):
         raise SystemExit("线上首页或行情校验失败")
