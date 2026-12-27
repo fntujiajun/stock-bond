@@ -56,6 +56,17 @@ test('dynamic history text comes from original counts', () => {
     script.indexOf('function buildBuyList()')) + 'initToday()', context);
   assert.match(elements.historyStats.textContent, /2 个交易日，低位占 50.0%，高位占 0.0%/);
 });
+test('a rounded boundary can keep two lows together or separate them', () => {
+  const next = {...fixed, d:[0,1,2,3,4], s:[1,2,3,4,5], u:[1,2,3,4,5], r:[1,2,3,4,5],
+    updated:'2026-12-14', z:[-2,-1.5,-1.8,0,-2.1], counts:{low:4,high:0},
+    now:{...fixed.now, z:-2.1,zone:'low'}, buys:[[0,-2],[4,-2.1]]};
+  assert.equal(check(sample, next), true);
+  assert.equal(check(sample, {...next, buys:[[0,-2]]}), false);
+  assert.equal(check(sample, {...next, now:{...next.now,mu:-1}}), false);
+  const split = {...next, counts:{low:3,high:0}};
+  assert.equal(check(sample, split), false);
+  assert.equal(check(sample, {...split, buys:[[0,-2],[2,-1.8],[4,-2.1]]}), true);
+});
 
 test('page renders the latest point, accessible controls and preserves zoom after refresh', async () => {
   const data = JSON.parse(fs.readFileSync('market.json', 'utf8'));

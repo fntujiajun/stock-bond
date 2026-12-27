@@ -35,18 +35,19 @@ def validate_snapshot(data):
     z, now, counts, events = (data.get(k) for k in ("z", "now", "counts", "buys"))
     if (not isinstance(now, dict) or any(not number(now.get(k)) for k in
             ("z", "mu", "sd", "pct", "toBuy", "toSell")) or now["z"] != z[-1]
-            or now["sd"] <= 0 or not 0 <= now["pct"] <= 100):
+            or now["mu"] <= 0 or now["sd"] <= 0 or not 0 <= now["pct"] <= 100):
         raise ValueError("快照当日摘要无效")
     zone = now.get("zone")
     if (zone not in ("low", "mid", "high")
             or (zone == "low" and z[-1] > -1.5) or (zone != "low" and z[-1] < -1.5)
             or (zone == "high" and z[-1] < 1) or (zone != "high" and z[-1] > 1)):
         raise ValueError("当日区间与 z 冲突")
-    if (not isinstance(counts, dict) or any(type(counts.get(k)) is not int for k in ("low", "high"))
-            or not sum(v < -1.5 for v in z) <= counts["low"] <= sum(v <= -1.5 for v in z)
-            or not sum(v > 1 for v in z) <= counts["high"] <= sum(v >= 1 for v in z)):
+    if not isinstance(counts, dict) or any(type(counts.get(k)) is not int for k in ("low", "high")):
         raise ValueError("快照历史计数无效")
-    if not isinstance(events, list) or len(events) > counts["low"] or (not events and counts["low"]):
+    high = counts["high"] - int(zone == "high")
+    if not sum(v > 1 for v in z[:-1]) <= high <= sum(v >= 1 for v in z[:-1]):
+        raise ValueError("快照高位计数与行情矛盾")
+    if not isinstance(events, list) or len(events) > counts["low"]:
         raise ValueError("快照低位事件数无效")
     previous = -2
     for item in events:
@@ -57,6 +58,33 @@ def validate_snapshot(data):
                 or v > -1.5 or z[i] > -1.5 or abs(v - z[i]) > .00551 or (i and z[i-1] < -1.5)):
             raise ValueError("快照低位记录与行情矛盾")
         previous = i
+
+    # 从一条进入记录到下一个明确的低位，中间的临界日必须连续处于低位。
+    # 尾部临界日可以落在任一侧。只验证可行范围，不用舍入值改写记录。
+    starts = {event[0] for event in events}
+    minimum = maximum = 0
+    uncounted = None
+    for i, value in enumerate(z):
+        if i in starts:
+            uncounted = i
+        if value > -1.5 or i + 1 in starts or (i == n - 1 and zone != "low"):
+            uncounted = None
+        if uncounted is not None:
+            maximum += 1
+        if value < -1.5 or i in starts or (i == n - 1 and zone == "low"):
+            if uncounted is None:
+                raise ValueError("快照低位记录有缺口")
+            minimum += i - uncounted + 1
+            uncounted = i + 1
+    if not minimum <= counts["low"] <= maximum:
+        raise ValueError("快照低位计数与记录矛盾")
+
+
+def render_html(serialized):
+    template = (Path(__file__).resolve().parents[1] / "templates" / "index.html").read_bytes()
+    if template.count(b"__DATA__") != 1:
+        raise ValueError("模板必须且只能包含一份快照")
+    return template.replace(b"__DATA__", serialized.replace(b"<", b"\\u003c"))
 
 
 def read_html(html):

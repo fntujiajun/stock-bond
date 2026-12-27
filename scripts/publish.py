@@ -8,7 +8,7 @@ import sys
 import time
 from urllib.request import Request, urlopen
 
-from snapshot import read_html, validate_snapshot
+from snapshot import render_html, validate_snapshot
 
 FILES = ("index.html", "market.json")
 SITE = Path("_site")
@@ -22,10 +22,10 @@ def report(message):
 
 
 def paired(folder):
-    data = json.loads((folder / "market.json").read_bytes())
-    html = (folder / "index.html").read_text(encoding="utf-8")
-    if read_html(html) != data:
-        raise ValueError("候选网页与快照不一致")
+    serialized = (folder / "market.json").read_bytes()
+    data = json.loads(serialized)
+    if (folder / "index.html").read_bytes() != render_html(serialized):
+        raise ValueError("候选网页不完整或与快照、模板不一致")
     validate_snapshot(data)
     return data
 

@@ -130,8 +130,8 @@ def _stock_range(code, label, start, end):
         raise ValueError(f"中证 {tag} 行情格式错误")
     result = {}
     for row in records:
-        if not isinstance(row, dict):
-            continue
+        if not isinstance(row, dict) or row.get("indexCode") != code:
+            raise ValueError(f"中证 {tag} 返回了错误或缺失的指数代码")
         day = str(row.get("tradeDate"))
         if len(day) != 8 or not day.isascii() or not day.isdigit() or not start <= day <= end:
             continue
@@ -179,7 +179,6 @@ def shanghai_from_snapshot(payload):
 
     result = {}
     previous = None
-    last_day = None
     for offset, value in zip(offsets, values):
         if isinstance(offset, bool) or not isinstance(offset, int) or offset < 0:
             raise ValueError("快照日期偏移无效")
@@ -194,12 +193,7 @@ def shanghai_from_snapshot(payload):
             raise ValueError(f"快照 {day} 缺少有效上证收盘价")
         result[day] = close
         previous = day
-        last_day = day
-    try:
-        updated_day = datetime.date.fromisoformat(str(updated)).strftime("%Y%m%d")
-    except (TypeError, ValueError) as error:
-        raise ValueError("快照 updated 无效") from error
-    if updated_day != last_day:
+    if updated != datetime.date.fromisoformat(previous).isoformat():
         raise ValueError("快照 updated 与最后一个交易日不一致")
     return result
 

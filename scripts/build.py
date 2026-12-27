@@ -10,7 +10,8 @@ from market import (
     shanghai_from_snapshot, stock_code, stock_sh,
 )
 from sessions import last_session, verify_new_days
-from snapshot import assign_revision, baselines, check_coverage, check_probe, statistics, validate_snapshot
+from snapshot import (assign_revision, baselines, check_coverage, check_probe,
+                      render_html, statistics, validate_snapshot)
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -71,14 +72,11 @@ def build(root, published_url, scheduled=False, *, target=None, cache=None, full
 
 
 def write_site(payload, output):
-    serialized = json.dumps(payload, separators=(",", ":"), allow_nan=False)
-    template = (ROOT / "templates" / "index.html").read_text(encoding="utf-8")
-    if template.count("__DATA__") != 1:
-        raise ValueError("模板必须且只能包含一份快照")
-    html = template.replace("__DATA__", serialized)
+    serialized = json.dumps(payload, separators=(",", ":"), allow_nan=False).encode("utf-8")
+    html = render_html(serialized)
     output.mkdir(parents=True, exist_ok=True)
-    for name, text in (("index.html", html), ("market.json", serialized)):
-        (output / name).write_bytes(text.encode("utf-8"))
+    (output / "index.html").write_bytes(html)
+    (output / "market.json").write_bytes(serialized)
 
 
 def run(root, output, published_url, allow_pending=False, scheduled=False, *, cache=None, full=False, runner=False):

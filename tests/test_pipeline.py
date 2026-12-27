@@ -82,6 +82,32 @@ class Pipeline(unittest.TestCase):
     def save_cache(self):
         history.save(self.cache, self.days, self.stocks, self.bonds, self.sh)
 
+    def test_wrong_or_missing_official_index_code_is_rejected(self):
+        for code in ("000001", None, ""):
+            row = {"tradeDate": self.target, "close": 4000, "indexCode": code}
+            with patch.object(market, "call", return_value=(200, json.dumps({"data": [row]}))), \
+                 self.assertRaisesRegex(ValueError, "指数代码"):
+                market._stock_range("H00300", "", "20261201", self.target)
+
+    def test_bare_snapshot_cannot_replace_the_web_page(self):
+        (self.root / "index.html").write_bytes(b"var D = " + (self.root / "market.json").read_bytes())
+        with self.assertRaisesRegex(ValueError, "网页不完整"):
+            publish.paired(self.root)
+
+    def test_a_lost_low_entry_fails_even_when_other_events_remain(self):
+        z = [0] * len(self.data["z"])
+        z[:5] = [-2, -1.5, -1.8, 0, -2.1]
+        data = dict(self.data, z=z, counts={"low": 4, "high": 0},
+                    buys=[[0, -2], [4, -2.1]], now=dict(self.data["now"], z=0, zone="mid"))
+        snapshot.validate_snapshot(data)
+        for change in ({"buys": data["buys"][:-1]}, {"counts": {"low": 3, "high": 0}},
+                       {"updated": self.target}, {"now": dict(data["now"], mu=-1)}):
+            with self.assertRaises(ValueError):
+                snapshot.validate_snapshot(data | change)
+        # A rounded -1.500 between two lows may also be the first day outside.
+        data.update(buys=[[0, -2], [2, -1.8], [4, -2.1]], counts={"low": 3, "high": 0})
+        snapshot.validate_snapshot(data)
+
     def test_cached_monday_matches_complete_recalculation(self):
         self.save_cache()
         monday = "20261228"

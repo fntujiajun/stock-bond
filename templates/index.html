@@ -868,28 +868,38 @@ function canReplace(current, next) {
   var summary = next.now, counts = next.counts;
   if (!summary || summary.z !== next.z[n-1] || !['low','mid','high'].includes(summary.zone) ||
       !['mu','sd','pct','toBuy','toSell'].every(function(k){ return Number.isFinite(summary[k]); }) ||
-      summary.sd <= 0 || summary.pct < 0 || summary.pct > 100 || !counts ||
+      summary.mu <= 0 || summary.sd <= 0 || summary.pct < 0 || summary.pct > 100 || !counts ||
       !Number.isInteger(counts.low) || !Number.isInteger(counts.high) ||
       counts.low < 0 || counts.high < 0 || counts.low + counts.high > n) return false;
   // 边界上的三位小数可能来自两侧，不能用舍入结果重算统计。
   if ((summary.zone === 'low' && summary.z > -1.5) || (summary.zone !== 'low' && summary.z < -1.5) ||
       (summary.zone === 'high' && summary.z < 1) || (summary.zone !== 'high' && summary.z > 1)) return false;
-  var lowMin=0, lowMax=0, highMin=0, highMax=0;
-  next.z.forEach(function(z){
-    if(z < -1.5) lowMin++;
-    if(z <= -1.5) lowMax++;
-    if(z > 1) highMin++;
-    if(z >= 1) highMax++;
-  });
-  if (counts.low < lowMin || counts.low > lowMax || counts.high < highMin || counts.high > highMax) return false;
-  return Array.isArray(next.buys) && next.buys.length <= counts.low &&
-    (counts.low === 0 || next.buys.length > 0) && next.buys.every(function(event, i){
+  if (!Array.isArray(next.buys) || next.buys.length > counts.low ||
+      !next.buys.every(function(event, i){
     return Array.isArray(event) && event.length === 2 && Number.isInteger(event[0]) && event[0] >= 0 && event[0] < n &&
       Number.isFinite(event[1]) && event[1] <= -1.5 && next.z[event[0]] <= -1.5 &&
       Math.abs(event[1] - next.z[event[0]]) <= 0.00551 &&
       (!event[0] || next.z[event[0]-1] >= -1.5) &&
       (!i || event[0] > next.buys[i-1][0] + 1);
-  });
+  })) return false;
+  var starts = new Set(next.buys.map(function(entry){return entry[0];}));
+  var lowMin=0, lowMax=0, uncounted=null;
+  var highMin = summary.zone === 'high' ? 1 : 0, highMax = highMin;
+  for (var j=0; j<n; j++) {
+    var z = next.z[j], latest = j===n-1;
+    if (!latest && z > 1) highMin++;
+    if (!latest && z >= 1) highMax++;
+    if (starts.has(j)) uncounted = j;
+    if (z > -1.5 || starts.has(j+1) || (latest && summary.zone !== 'low')) uncounted = null;
+    if (uncounted !== null) lowMax++;
+    if (z < -1.5 || starts.has(j) || (latest && summary.zone === 'low')) {
+      if (uncounted === null) return false;
+      lowMin += j - uncounted + 1;
+      uncounted = j + 1;
+    }
+  }
+  return counts.low >= lowMin && counts.low <= lowMax &&
+         counts.high >= highMin && counts.high <= highMax;
 }
 
 (function () {
