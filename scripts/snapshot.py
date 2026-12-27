@@ -1,12 +1,62 @@
 """Checks shared by the offline regression tests and the Pages builder."""
 import datetime
+import http.client
 import json
 import math
 from pathlib import Path
 import time
+import urllib.error
 import urllib.request
 
-from market import MAX_BODY_SIZE, ROLLING_WINDOW
+from market import (MAX_BODY_SIZE, ROLLING_WINDOW, TRANSIENT_HTTP,
+                    TransientFetchError, shanghai_from_snapshot)
+
+
+def validate_snapshot(data):
+    """发布前校验完整快照。舍入后恰在阈值上的 z 不能反推原始分类。"""
+    days = shanghai_from_snapshot(data)
+    n = len(days)
+    if data.get("schema") != 3 or data["d"][0] != 0:
+        raise ValueError("快照版本或日期起点错误")
+    if data.get("from") != datetime.date.fromisoformat(next(iter(days))).strftime("%Y-%m"):
+        raise ValueError("快照起始月份错误")
+    revision = data.get("revision")
+    if type(revision) is not int or not 0 < revision < 2**53:
+        raise ValueError("快照版本号无效")
+
+    def number(value):
+        return type(value) in (int, float) and math.isfinite(value)
+
+    for k in ("s", "u", "z", "r"):
+        a = data.get(k)
+        if not isinstance(a, list) or len(a) != n or any(
+                not number(v) or (k != "z" and v <= 0) for v in a):
+            raise ValueError(f"快照 {k} 行情无效")
+    z, now, counts, events = (data.get(k) for k in ("z", "now", "counts", "buys"))
+    if (not isinstance(now, dict) or any(not number(now.get(k)) for k in
+            ("z", "mu", "sd", "pct", "toBuy", "toSell")) or now["z"] != z[-1]
+            or now["sd"] <= 0 or not 0 <= now["pct"] <= 100):
+        raise ValueError("快照当日摘要无效")
+    zone = now.get("zone")
+    if (zone not in ("low", "mid", "high")
+            or (zone == "low" and z[-1] > -1.5) or (zone != "low" and z[-1] < -1.5)
+            or (zone == "high" and z[-1] < 1) or (zone != "high" and z[-1] > 1)):
+        raise ValueError("当日区间与 z 冲突")
+    if (not isinstance(counts, dict) or any(type(counts.get(k)) is not int for k in ("low", "high"))
+            or not sum(v < -1.5 for v in z) <= counts["low"] <= sum(v <= -1.5 for v in z)
+            or not sum(v > 1 for v in z) <= counts["high"] <= sum(v >= 1 for v in z)):
+        raise ValueError("快照历史计数无效")
+    if not isinstance(events, list) or len(events) > counts["low"] or (not events and counts["low"]):
+        raise ValueError("快照低位事件数无效")
+    previous = -2
+    for item in events:
+        if not isinstance(item, list) or len(item) != 2:
+            raise ValueError("快照低位记录无效")
+        i, v = item
+        if (type(i) is not int or not previous + 1 < i < n or not number(v)
+                or v > -1.5 or z[i] > -1.5 or abs(v - z[i]) > .00551 or (i and z[i-1] < -1.5)):
+            raise ValueError("快照低位记录与行情矛盾")
+        previous = i
 
 
 def read_html(html):
@@ -16,33 +66,45 @@ def read_html(html):
     return json.JSONDecoder().raw_decode(body)[0]
 
 
+def read_public(url, filename):
+    if not url.startswith("https://"):
+        raise ValueError("已发布页面必须使用 HTTPS")
+    path = "" if filename == "index.html" else filename
+    request = urllib.request.Request(
+        url.rstrip("/") + "/" + path + "?baseline=" + str(time.time_ns()),
+        headers={"Cache-Control": "no-cache"},
+    )
+    try:
+        with urllib.request.urlopen(request, timeout=15) as response:
+            raw = response.read(MAX_BODY_SIZE + 1)
+    except urllib.error.HTTPError as exc:
+        exc.close()
+        if exc.code not in TRANSIENT_HTTP:
+            raise
+        raise TransientFetchError(f"{filename} HTTP {exc.code}") from exc
+    except (OSError, http.client.HTTPException) as exc:
+        raise TransientFetchError(f"{filename} 暂时无法读取") from exc
+    if len(raw) > MAX_BODY_SIZE:
+        raise ValueError("已发布文件过大")
+    return raw.decode("utf-8")
+
+
 def baselines(root, published_url):
-    result = []
+    """Respect the newest copy even when the CDN serves a mixed release."""
+    unique = []
     for name in ("index.html", "market.json"):
         path = Path(root) / name
-        if path.exists():
-            body = path.read_text(encoding="utf-8")
-            result.append(read_html(body) if name == "index.html" else json.loads(body))
-    if published_url:
-        if not published_url.startswith("https://"):
-            raise ValueError("已发布页面必须使用 HTTPS")
-        request = urllib.request.Request(
-            published_url + "?baseline=" + str(time.time_ns()),
-            headers={"Cache-Control": "no-cache"},
-        )
-        with urllib.request.urlopen(request, timeout=20) as response:
-            raw = response.read(MAX_BODY_SIZE + 1)
-        if len(raw) > MAX_BODY_SIZE:
-            raise ValueError("已发布页面过大")
-        result.append(read_html(raw.decode("utf-8")))
-    unique = []
-    for data in result:
-        if data in unique:
-            continue
-        size = len(data["d"])
-        if any(len(data[k]) != size for k in ("s", "z", "r")):
-            raise ValueError("历史行情数组长度不一致")
-        unique.append(data)
+        sources = [path.read_text(encoding="utf-8")] if path.is_file() else []
+        if published_url:
+            sources.append(read_public(published_url, name))
+        for body in sources:
+            data = read_html(body) if name == "index.html" else json.loads(body)
+            if data in unique:
+                continue
+            validate_snapshot(data)
+            if any(d["updated"] == data["updated"] and d["revision"] == data["revision"] for d in unique):
+                raise ValueError("同一日期、同一版本的快照内容不一致")
+            unique.append(data)
     return unique
 
 

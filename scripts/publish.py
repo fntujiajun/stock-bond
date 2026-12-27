@@ -1,4 +1,6 @@
-"""Select a complete runner result and verify the public site byte for byte."""
+"""Select validated outputs and check what readers receive from GitHub Pages."""
+import datetime
+import http.client
 import json
 import os
 from pathlib import Path
@@ -6,8 +8,7 @@ import sys
 import time
 from urllib.request import Request, urlopen
 
-from market import shanghai_from_snapshot
-from snapshot import read_html
+from snapshot import read_html, validate_snapshot
 
 FILES = ("index.html", "market.json")
 SITE = Path("_site")
@@ -20,33 +21,56 @@ def report(message):
             print(message, file=summary)
 
 
+def paired(folder):
+    data = json.loads((folder / "market.json").read_bytes())
+    html = (folder / "index.html").read_text(encoding="utf-8")
+    if read_html(html) != data:
+        raise ValueError("候选网页与快照不一致")
+    validate_snapshot(data)
+    return data
+
+
 def select(root):
-    candidates = []
-    for path in root.glob("market-snapshot-*/market.json"):
-        data = json.loads(path.read_bytes())
-        html = path.with_name("index.html").read_text(encoding="utf-8")
-        if read_html(html) != data or data.get("schema") != 3:
-            raise ValueError("候选网页与快照不一致")
-        shanghai_from_snapshot(data)
-        candidates.append((data["updated"], path.parent, data))
+    candidates, current_days, waiting, retries, unavailable = [], [], [], [], []
+    for folder in root.glob("market-snapshot-*"):
+        names = {f.name for f in folder.iterdir()}
+        if names == set(FILES):
+            data = paired(folder)
+            candidates.append((data["updated"], folder, data))
+            continue
+        for marker, output in (("current.txt", current_days), ("pending.txt", waiting),
+                               ("retry.txt", retries), ("unavailable.txt", unavailable)):
+            if names == {marker}:
+                value = (folder / marker).read_text(encoding="ascii")
+                if value != "calendar" or marker in ("current.txt", "pending.txt"):
+                    if datetime.date.fromisoformat(value).strftime("%Y%m%d") != value:
+                        raise ValueError("构建机交易日格式错误")
+                output.append(value)
+                break
+        else:
+            raise ValueError("候选目录混有无关文件或缺少发布文件")
+    targets = {s for s in current_days + waiting + retries + unavailable if s != "calendar"}
+    if len(targets) > 1:
+        raise ValueError("构建机目标交易日不一致")
+    if unavailable:
+        report("有构建机无法取得完整行情，本轮仅接受其他机器独立验证的结果。")
     if not candidates:
-        if any(root.glob("market-snapshot-*/current.txt")):
-            # Use the checked-in pair only after checking the public site below.
+        if current_days:
+            if waiting:
+                report("另一台构建机行情尚未齐全，将逐字节核对已发布内容。")
             return Path(".")
-        waiting = [file.read_text(encoding="ascii") for file in root.glob("market-snapshot-*/pending.txt")]
-        retries = list(root.glob("market-snapshot-*/retry.txt"))
-        if retries and len(retries) + len(waiting) == 2:
-            report("本轮未发布。行情服务暂时不可用，保留原页面，下轮自动补查。")
+        if len(retries) + len(waiting) == 2:
+            report("本轮未发布。行情未齐或暂时不可用，保留原页面，下轮自动补查。")
             return None
-        if len(waiting) == 2 and len(set(waiting)) == 1:
-            print(f"::notice::{waiting[0]} 行情尚未齐全，保留当前页面，下一轮自动重试")
-            return None
-        raise ValueError("两台构建机均未生成完整行情，保留已发布页面")
+        raise ValueError("无可用行情或只收到单方待重试结果，保留已发布页面")
+
     day, folder, data = max(candidates, key=lambda c: (c[0], c[1].name.endswith("ubuntu-latest")))
+    if targets and day.replace("-", "") not in targets:
+        raise ValueError("候选行情未覆盖另一台机器的目标日")
     for other_day, _, other in candidates:
-        if other_day == day and any(other.get(k) != data.get(k) for k in data.keys() | other.keys()
-                                    if k != "revision"):
-            raise ValueError("两台构建机同日行情不一致，等待重试")
+        if other_day != day or any(other.get(k) != data.get(k) for k in data.keys() | other.keys()
+                                   if k != "revision"):
+            raise ValueError("两台构建机行情不一致，拒绝发布")
     print(f"Selected {folder.name}, data through {day}")
     return folder
 
@@ -67,33 +91,48 @@ def verify(base, attempts, folder=SITE):
     for i in range(attempts):
         try:
             if current(base, folder):
-                payload = json.loads((folder / "market.json").read_bytes())
+                payload = paired(folder)
                 print(f"Public Pages verified: {payload['updated']}, {len(payload['d'])} trading days")
                 return True
-        except OSError as error:
+        except (OSError, http.client.HTTPException) as error:
             print(f"Public check {i+1}: {error}", flush=True)
         if i + 1 < attempts:
             time.sleep(10)
     return False
 
 
+def prepare(base, allow_pending=False):
+    root = Path("_candidates")
+    if {p.name for p in root.iterdir()} != {"market-snapshot-ubuntu-latest", "market-snapshot-windows-latest"}:
+        raise ValueError("构建机报告不全或存在未知构建结果")
+    selected = select(root)
+    if selected is None:
+        if not allow_pending:
+            raise ValueError("末轮或手动更新未获得有效行情")
+        return False
+    if selected == Path("."):
+        data = paired(selected)
+        for file in root.glob("market-snapshot-*/current.txt"):
+            if file.read_text(encoding="ascii") != data["updated"].replace("-", ""):
+                raise ValueError("仓库快照不是目标交易日")
+        if not verify(base, 3, selected):
+            raise ValueError("仓库与线上页面不一致，不能跳过校验")
+        print("Verified both public files. No new trading day.")
+        return False
+    selected.rename(SITE)
+    if all(Path(name).is_file() and Path(name).read_bytes() == (SITE / name).read_bytes()
+           for name in FILES) and verify(base, 2):
+        print("Repository and public site are current.")
+        return False
+    return True
+
+
 if __name__ == "__main__":
     command, url = sys.argv[1:]
     if command == "select":
-        selected = select(Path("_candidates"))
-        if selected is None:
-            Path("unchanged").touch()
-            raise SystemExit(0)
-        if selected == Path("."):
-            if not verify(url, 3, selected):
-                raise SystemExit("仓库与线上页面不一致，不能跳过校验")
-            print("Verified both public files. No new trading day.")
-            Path("unchanged").touch()
-            raise SystemExit(0)
-        selected.rename(SITE)
-        if all(Path(name).is_file() and Path(name).read_bytes() == (SITE / name).read_bytes()
-               for name in FILES) and verify(url, 1):
-            print("Repository and public site are current.")
-            Path("unchanged").touch()
+        publish = prepare(url, allow_pending=os.environ.get("ALLOW_PENDING") == "true")
+        if os.getenv("GITHUB_OUTPUT"):
+            with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
+                print(f"publish={str(publish).lower()}", file=out)
     elif command != "verify" or not verify(url, 10):
         raise SystemExit("线上首页或行情校验失败")

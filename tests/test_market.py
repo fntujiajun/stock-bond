@@ -8,12 +8,14 @@ import statistics as stats
 import sys
 import tempfile
 import unittest
+from urllib.error import HTTPError
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 import build
 import market
 import publish
+import sessions
 import snapshot
 
 
@@ -31,6 +33,8 @@ class Regression(unittest.TestCase):
         self.u = {day: 3000 + i for i, day in enumerate(self.days)}
         self.payload = snapshot.statistics(self.days, self.s, self.b, self.u)
         snapshot.assign_revision(self.payload, [])
+        self.enterContext(patch.object(build, "last_session", return_value=self.days[-1]))
+        self.enterContext(patch.dict("os.environ", {"GITHUB_STEP_SUMMARY": ""}))
 
     def test_rolling_window_and_distribution(self):
         ratios = [price / 200 for price in self.s.values()]
@@ -65,6 +69,7 @@ class Regression(unittest.TestCase):
             b = dict(zip(days, self.b.values()))
             u = dict(zip(days, self.u.values()))
             previous = snapshot.statistics(days[:-1], s, b, u)
+            snapshot.assign_revision(previous, [])
             build.write_site(previous, self.root)
             probe = {d: s[d] for d in days[-26:]}
             full = {d: s[d] for d in days[:-1]}
@@ -126,7 +131,7 @@ class Regression(unittest.TestCase):
 
     def test_rollback(self):
         with self.assertRaises(ValueError):
-            snapshot.check_probe({}, self.s, "20990101")
+            snapshot.check_probe(dict(list(self.s.items())[-7:]), self.s, "20990101")
 
     def test_missing_new_day_in_any_series(self):
         for prices in (self.s, self.b, self.u):
@@ -161,8 +166,7 @@ class Regression(unittest.TestCase):
             self.assertEqual(market.bond(set(self.days)), self.b)
             self.assertEqual(call.call_count, 2)
 
-    def test_full_build_ignores_legacy_and_preserves_revision(self):
-        (self.root / "data.json").write_text("invalid")
+    def test_full_build_preserves_revision_until_correction(self):
         build.write_site(self.payload, self.root)
         with patch.object(build, "stock_code", return_value=self.s), \
              patch.object(build, "stock_sh", return_value=self.u), \
@@ -172,7 +176,6 @@ class Regression(unittest.TestCase):
             fixed = build.build(self.root, None)
         self.assertGreater(fixed["revision"], self.payload["revision"])
         self.assertEqual(fixed["updated"], self.payload["updated"])
-        self.assertNotIn("data.json", (self.root / "index.html").read_text(encoding="utf-8"))
 
     def test_only_late_latest_bond_can_wait(self):
         for missing in (self.days[-1], self.days[-2]):
@@ -190,42 +193,34 @@ class Regression(unittest.TestCase):
                 market.stock_sh(cache, self.days[-1], self.days)
 
     def test_wait_requires_two_confirmations_and_stops_at_final_attempt(self):
-        day = market.latest_calendar_date()
+        day = self.days[-1]
         with patch.object(build, "build", side_effect=market.PendingQuote("中债", day)):
             with self.assertRaises(market.PendingQuote):
                 build.run(self.root, self.root, None)
             first = self.root / "market-snapshot-ubuntu-latest"
             second = self.root / "market-snapshot-windows-latest"
-            build.run(self.root, first, None, allow_pending=True)
+            build.run(self.root, first, None, allow_pending=True, scheduled=True)
             with self.assertRaises(ValueError):
                 publish.select(self.root)
-            build.run(self.root, second, None, allow_pending=True)
+            build.run(self.root, second, None, allow_pending=True, scheduled=True)
             self.assertIsNone(publish.select(self.root))
             self.assertFalse((first / "market.json").exists())
         for failure in (market.PendingQuote("中债", "20220101"), ValueError("conflict"), TimeoutError()):
             with patch.object(build, "build", side_effect=failure), self.assertRaises(type(failure)):
-                build.run(self.root, self.root, None, allow_pending=True)
+                build.run(self.root, self.root, None, allow_pending=True, scheduled=True)
 
-    def test_recent_confirmed_publication_skips_bond_probe(self):
+    def test_same_day_also_rechecks_bonds_and_shanghai(self):
         build.write_site(self.payload, self.root)
-        first = self.root / "market-snapshot-ubuntu-latest"
-        probe = {k: self.s[k] for k in self.days[-7:]}
+        self.b[self.days[-1]] += 2
+        self.u[self.days[-1]] += 1
         with patch.object(build, "baselines", return_value=[self.payload]), \
-             patch.object(build, "stock_code", return_value=probe) as fetch, \
-             patch.object(build, "bond", side_effect=AssertionError("unnecessary full fetch")):
-            build.run(self.root, first, "https://example.invalid/", scheduled=True)
-            self.assertEqual(fetch.call_count, 1)
-        self.assertEqual(publish.select(self.root), Path("."))
-        second = self.root / "market-snapshot-windows-latest"
-        build.write_site(self.payload, second)
-        self.assertEqual(publish.select(self.root), second)
-
-    def test_skip_expires_and_never_ignores_new_or_changed_day(self):
-        probe = {k: self.s[k] for k in self.days[-7:]}
-        self.assertTrue(build.recent_match(self.payload, probe))
-        self.assertFalse(build.recent_match(self.payload, probe | {"20230526": 1}))
-        self.assertFalse(build.recent_match(self.payload, probe | {self.days[-1]: 1}))
-        self.assertFalse(build.recent_match(dict(self.payload, revision=1), probe))
+             patch.object(build, "stock_code", return_value=self.s), \
+             patch.object(build, "stock_sh", return_value=self.u), \
+             patch.object(build, "bond", return_value=self.b):
+            actual = build.build(self.root, "https://example.invalid/", scheduled=True)
+        self.assertGreater(actual["revision"], self.payload["revision"])
+        self.assertNotEqual(actual["r"][-1], self.payload["r"][-1])
+        self.assertNotEqual(actual["u"][-1], self.payload["u"][-1])
 
     def test_network_outage_defers_only_scheduled_runs(self):
         with patch.object(market, "call", side_effect=TimeoutError()), patch("market.time.sleep"):
@@ -236,7 +231,7 @@ class Regression(unittest.TestCase):
                 build.run(self.root, self.root, None)
             for runner in ("ubuntu-latest", "windows-latest"):
                 path = self.root / ("market-snapshot-" + runner)
-                build.run(self.root, path, None, scheduled=True)
+                build.run(self.root, path, None, allow_pending=True, scheduled=True)
                 self.assertFalse((path / "market.json").exists())
             with patch.object(publish, "report") as report:
                 self.assertIsNone(publish.select(self.root))
@@ -252,8 +247,46 @@ class Regression(unittest.TestCase):
                 build.run(self.root, self.root, None, scheduled=True)
 
     def test_published_site_unreachable(self):
-        with patch("urllib.request.urlopen", side_effect=TimeoutError()), self.assertRaises(TimeoutError):
+        with patch("urllib.request.urlopen", side_effect=TimeoutError()), \
+             self.assertRaises(market.TransientFetchError) as raised:
             build.build(self.root, "https://example.invalid/")
+        self.assertIsInstance(raised.exception.__cause__, TimeoutError)
+        for code in (403, 404, 429, 503):
+            failure = HTTPError("https://example.invalid/", code, "test", {}, io.BytesIO())
+            expected = market.TransientFetchError if code in (429, 503) else type(failure)
+            with self.subTest(code=code), patch("urllib.request.urlopen", side_effect=failure), \
+                 self.assertRaises(expected):
+                build.build(self.root, "https://example.invalid/")
+
+    def test_final_slot_outage_requires_verified_pair(self):
+        out = self.root / "market-snapshot-ubuntu-latest"
+        url = "https://example.invalid/"
+        with patch.object(build, "build", side_effect=market.TransientFetchError("timeout")), \
+             patch.object(build, "last_session", return_value=self.days[-1]):
+            with self.assertRaises(market.TransientFetchError):
+                build.run(self.root, out, url, scheduled=True)
+            build.write_site(self.payload, self.root)
+            with patch.object(build, "last_session", return_value="20990101"), \
+                 self.assertRaises(market.TransientFetchError):
+                build.run(self.root, out, url, scheduled=True)
+            self.assertFalse(out.exists())
+            build.run(self.root, out, url, scheduled=True)
+            self.assertEqual(publish.select(self.root), Path("."))
+            self.assertFalse((out / "retry.txt").exists())
+
+    def test_post_midnight_schedule_uses_session_day(self):
+        for stamp, expected in (("2026-12-25 18:37", "20261225"), ("2026-12-26 01:23", "20261225"),
+                                ("2026-12-24 02:05", "20261223"), ("2026-12-28 18:39", "20261228")):
+            t = datetime.datetime.fromisoformat(stamp)
+            self.assertEqual(sessions.last_session(t.replace(tzinfo=market.BEIJING)), expected)
+
+    def test_validation_rejects_incomplete_and_impossible_fields(self):
+        snapshot.validate_snapshot(self.payload)
+        for key, value in [("z", self.payload["z"][:-1]), ("u", []), ("r", [0]*len(self.payload["d"])),
+                           ("from", None), ("revision", 0), ("buys", [[0, 2.5]]),
+                           ("counts", {"low": -1, "high": 0})]:
+            with self.subTest(key=key), self.assertRaises(ValueError):
+                snapshot.validate_snapshot({**self.payload, key: value})
 
     def test_selection_rejects_conflicting_same_day(self):
         with self.assertRaises(ValueError):

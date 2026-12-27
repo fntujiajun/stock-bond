@@ -3,3 +3,6 @@ __pycache__/
 .DS_Store
 Thumbs.db
 *.log
+_site/
+_quotes/
+_candidates/

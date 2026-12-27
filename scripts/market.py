@@ -1,6 +1,6 @@
-# -*- coding: utf-8 -*-
 """读取股债比价所用的官方指数行情。"""
 import datetime
+import http.client
 import json
 import math
 import time
@@ -44,7 +44,10 @@ def call(url, method="GET", data=None, extra=None, timeout=20):
                 raise ValueError("行情响应超出大小限制")
             return r.status, body
     except urllib.error.HTTPError as e:
+        e.close()
         return e.code, b""
+    except http.client.HTTPException as error:
+        raise TransientFetchError("行情响应传输中断") from error
 
 
 def latest_calendar_date():
@@ -281,7 +284,7 @@ def bond(required_dates):
             continue
         print(f"[chinabond] {host} rows={len(result)} first={min(result)} last={max(result)}")
         return result
-    if pending == len(errors):
+    if pending and pending + transient == len(errors):
         raise PendingQuote("中债", max(required_dates))
     if transient == len(errors):
         raise TransientFetchError("两个中债域名重试后均暂时不可用")
